@@ -2,7 +2,7 @@ use crate::chunks;
 use crate::codec::{BufReader, BufWriter, CodecError, convert_bitset_26_3_to_legacy};
 use crate::config;
 use crate::entities;
-use crate::generated::ids::arg_26_4;
+use crate::generated::ids::{arg_26_4, entity_26_4};
 use crate::generated::packets::cb_play;
 use crate::generated::tags::REMOVED_REGISTRIES;
 use crate::items;
@@ -222,6 +222,9 @@ fn translate_login(
 
     let entity_id = r.read_i32()?;
     conn.client_entity_id = entity_id;
+    conn.entity_types.clear();
+    conn.saddled_entities.clear();
+    conn.entity_types.insert(entity_id, entity_26_4::PLAYER);
     w.write_i32(entity_id);
     w.write_bool(r.read_bool()?); // is_hardcore
 
@@ -259,6 +262,12 @@ fn translate_respawn(
     let mut w = BufWriter::with_capacity(payload.len() + 16);
     let gm = translate_spawn_data(&mut r, &mut w, conn)?;
     conn.gamemode = gm;
+    conn.entity_types.clear();
+    conn.saddled_entities.clear();
+    if conn.client_entity_id >= 0 {
+        conn.entity_types
+            .insert(conn.client_entity_id, entity_26_4::PLAYER);
+    }
     w.write_u8(r.read_u8()?); // data_kept
     Ok(rewrite_bytes(mapped_id, w))
 }
@@ -530,7 +539,7 @@ fn translate_commands(
             let sugg_key = match sugg_id {
                 1 => "minecraft:available_sounds",
                 2 => "minecraft:summonable_entities",
-                3 => "minecraft:post_effects",
+                3 if target >= Version::V26_3 => "minecraft:post_effects",
                 _ => "minecraft:ask_server",
             };
             w.write_string(sugg_key);

@@ -21,12 +21,11 @@ No external proxy is required: PumpkinVia registers older protocol versions dire
 
 `1.21`–`1.21.3` are intentionally excluded.
 
-## Installation (WASM or Native WIT)
+## Installation (WASM)
 
-Download either build artifact from the latest **GitHub Actions** run and drop it into your Pumpkin server's `plugins/` directory:
+Download the `pumpkinvia-wasm` artifact (`pumpkinvia.wasm`) from the latest **GitHub Actions** run and drop it into your Pumpkin server's `plugins/` directory:
 
 - **WebAssembly component (`wasm32-wasip3`)**: `pumpkinvia.wasm` (sandboxed via Wasmtime, supports unload/reload).
-- **Native WIT shared library**: `libpumpkinvia.so` (Linux), `pumpkinvia.dll` (Windows), or `libpumpkinvia.dylib` (macOS) — loaded by Pumpkin's `NativeWitPluginLoader`.
 
 ## Known Upstream Pumpkin 26.4 Limitation (Encryption)
 
@@ -36,7 +35,7 @@ Until upstream Pumpkin fixes that login encryption mismatch, set `encryption = f
 
 ## Building & Testing
 
-All formatting, lints, unit tests, `wasm32-wasip3` builds, and native `cdylib` builds are run via [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+All formatting, lints, unit tests, and `wasm32-wasip3` builds are run on **GitHub Actions** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 ```bash
 cargo fmt --all -- --check
@@ -44,7 +43,6 @@ cargo test -p pumpkinvia-core --all-targets
 cargo clippy -p pumpkinvia-core --all-targets -- -D warnings
 cargo clippy -p pumpkinvia --target wasm32-wasip3 -- -D warnings
 cargo build --release -p pumpkinvia --target wasm32-wasip3
-cargo build --release -p pumpkinvia
 ```
 
 Regenerating tables from `.ref/ViaVersion`, `.ref/ViaBackwards`, and `.ref/Pumpkin`:

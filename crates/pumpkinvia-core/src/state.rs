@@ -128,6 +128,7 @@ pub struct ConnState {
     /// entity_ids currently wearing a saddle in equipment slot 7 (for 1.21.4 metadata)
     pub saddled_entities: HashSet<i32>,
     pub sent_mod_list: bool,
+    pub last_seen: u64,
 }
 
 impl ConnState {
@@ -141,7 +142,7 @@ impl ConnState {
             current_dim_min_y: -64,
             current_dim_sections: 24,
             current_dim_coord_scale: 1.0,
-            biomes_sent: 64,
+            biomes_sent: 68,
             entity_types: HashMap::new(),
             pending_teleport_id: None,
             last_yaw: 0.0,
@@ -152,6 +153,7 @@ impl ConnState {
             open_window_types: HashMap::new(),
             saddled_entities: HashSet::new(),
             sent_mod_list: false,
+            last_seen: 0,
         }
     }
 
@@ -169,14 +171,14 @@ impl ConnState {
 
 #[derive(Default)]
 pub struct ConnRegistry {
-    conns: Mutex<HashMap<u64, ConnState>>,
+    conns: Mutex<(u64, HashMap<u64, ConnState>)>,
 }
 
 impl ConnRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            conns: Mutex::new(HashMap::new()),
+            conns: Mutex::new((0, HashMap::new())),
         }
     }
 
@@ -190,10 +192,26 @@ impl ConnRegistry {
             .conns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = guard
+        guard.0 = guard.0.saturating_add(1);
+        let tick = guard.0;
+        let map = &mut guard.1;
+        if !map.contains_key(&conn_id) && map.len() >= 1024 {
+            map.retain(|_, s| tick.saturating_sub(s.last_seen) <= 50_000);
+            if map.len() >= 1024 {
+                let oldest = map
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_seen)
+                    .map(|(&id, _)| id);
+                if let Some(oldest_id) = oldest {
+                    map.remove(&oldest_id);
+                }
+            }
+        }
+        let state = map
             .entry(conn_id)
             .or_insert_with(|| ConnState::new(version));
         state.version = version;
+        state.last_seen = tick;
         f(state)
     }
 
@@ -202,7 +220,7 @@ impl ConnRegistry {
             .conns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(&conn_id);
+        guard.1.remove(&conn_id);
     }
 
     pub fn clear(&self) {
@@ -210,6 +228,6 @@ impl ConnRegistry {
             .conns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clear();
+        guard.1.clear();
     }
 }

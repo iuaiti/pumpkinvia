@@ -20,180 +20,423 @@ const fn is_bed_26_4(state_id: i32) -> bool {
     state_id >= BED_STATE_MIN_26_4 && state_id <= BED_STATE_MAX_26_4
 }
 
-fn unpack_values(longs: &[i64], bits: u8, count: usize) -> Vec<i32> {
-    let b = usize::from(bits);
-    let per_long = 64 / b;
-    let mask = if b >= 32 {
-        u64::MAX >> (64 - b)
-    } else {
-        (1u64 << b) - 1
-    };
-    let mut out = Vec::with_capacity(count);
-    for l in longs {
-        let word = *l as u64;
-        for j in 0..per_long {
-            if out.len() == count {
-                break;
-            }
-            let val = ((word >> (j * b)) & mask) as i32;
-            out.push(val);
-        }
+#[inline]
+fn remap_bs_fast(bs_table: &[u16], state_id: i32) -> i32 {
+    if state_id < 0 {
+        return 0;
     }
-    while out.len() < count {
-        out.push(0);
-    }
-    out
+    bs_table
+        .get(state_id as usize)
+        .copied()
+        .map_or(0, i32::from)
 }
 
-fn pack_values(values: &[i32], bits: u8) -> Vec<i64> {
-    let b = usize::from(bits);
+#[inline]
+fn write_packed_u8_indices(w: &mut BufWriter, indices: &[u8], bpe: u8, with_long_len: bool) {
+    let b = usize::from(bpe.max(1));
     let per_long = 64 / b;
-    let mask = if b >= 32 {
-        u64::MAX >> (64 - b)
-    } else {
-        (1u64 << b) - 1
-    };
-    let long_count = values.len().div_ceil(per_long);
-    let mut out = Vec::with_capacity(long_count);
+    if with_long_len {
+        w.write_varint(indices.len().div_ceil(per_long) as i32);
+    }
+    for chunk in indices.chunks(per_long) {
+        let mut word = 0u64;
+        for (j, &idx) in chunk.iter().enumerate() {
+            word |= u64::from(idx) << (j * b);
+        }
+        w.write_i64(word as i64);
+    }
+}
+
+#[inline]
+fn write_packed_i32_values(w: &mut BufWriter, values: &[i32], bpe: u8, with_long_len: bool) {
+    let b = usize::from(bpe.max(1));
+    let per_long = 64 / b;
+    let mask = if b >= 64 { u64::MAX } else { (1u64 << b) - 1 };
+    if with_long_len {
+        w.write_varint(values.len().div_ceil(per_long) as i32);
+    }
     for chunk in values.chunks(per_long) {
         let mut word = 0u64;
-        for (j, &v) in chunk.iter().enumerate() {
-            word |= ((v as u64) & mask) << (j * b);
+        for (j, &val) in chunk.iter().enumerate() {
+            word |= ((val as u64) & mask) << (j * b);
         }
-        out.push(word as i64);
+        w.write_i64(word as i64);
     }
-    out
 }
 
-enum DecodedPalette {
-    Single(i32),
-    Indexed(Vec<i32>), // unpacked 4096 values (already actual registry IDs)
+struct BlockSectionCtx<'a> {
+    bs_table: &'a [u16],
+    target_global_bits: u8,
+    with_len_1_21_4: bool,
+    collect_beds: bool,
+    base_y: i32,
 }
 
-fn read_paletted_container_26_4(
-    r: &mut BufReader<'_>,
-    entry_count: usize,
-    highest_local_bits: u8,
-    global_bits: u8,
-) -> Result<(u8, DecodedPalette, Option<Vec<i32>>), CodecError> {
-    let bpe = r.read_u8()?;
+#[inline]
+fn push_bed_pos(beds: &mut Vec<(u8, i16)>, block_idx: usize, base_y: i32) {
+    let lx = block_idx & 0xF;
+    let lz = (block_idx >> 4) & 0xF;
+    let ly = (block_idx >> 8) & 0xF;
+    beds.push((((lx << 4) | lz) as u8, (base_y + ly as i32) as i16));
+}
+
+fn translate_block_section_26_4(
+    sr: &mut BufReader<'_>,
+    sw: &mut BufWriter,
+    ctx: &BlockSectionCtx<'_>,
+    beds: &mut Vec<(u8, i16)>,
+) -> Result<(), CodecError> {
+    let bpe = sr.read_u8()?;
     if bpe == 0 {
-        let val = r.read_varint()?;
-        return Ok((0, DecodedPalette::Single(val), None));
-    }
-    if bpe <= highest_local_bits {
-        let plen = r.read_varint_len("palette_len")?;
-        let mut palette = Vec::with_capacity(plen.min(4096));
-        for _ in 0..plen {
-            palette.push(r.read_varint()?);
-        }
-        let per_long = 64 / usize::from(bpe);
-        let long_count = entry_count.div_ceil(per_long);
-        let mut longs = Vec::with_capacity(long_count);
-        for _ in 0..long_count {
-            longs.push(r.read_i64()?);
-        }
-        let indices = unpack_values(&longs, bpe, entry_count);
-        let values = indices
-            .into_iter()
-            .map(|idx| palette.get(idx as usize).copied().unwrap_or(0))
-            .collect();
-        Ok((bpe, DecodedPalette::Indexed(values), Some(palette)))
-    } else {
-        let gb = global_bits.max(1);
-        let per_long = 64 / usize::from(gb);
-        let long_count = entry_count.div_ceil(per_long);
-        let mut longs = Vec::with_capacity(long_count);
-        for _ in 0..long_count {
-            longs.push(r.read_i64()?);
-        }
-        let values = unpack_values(&longs, gb, entry_count);
-        Ok((gb, DecodedPalette::Indexed(values), None))
-    }
-}
-
-fn write_paletted_container_for_target(
-    w: &mut BufWriter,
-    values: &DecodedPalette,
-    min_local_bits: u8,
-    highest_local_bits: u8,
-    global_bits: u8,
-    with_long_len_prefix: bool,
-) {
-    match values {
-        DecodedPalette::Single(val) => {
-            w.write_u8(0);
-            w.write_varint(*val);
-            if with_long_len_prefix {
-                w.write_varint(0);
+        let st = sr.read_varint()?;
+        if ctx.collect_beds && is_bed_26_4(st) {
+            for ly in 0..16 {
+                for lz in 0..16 {
+                    for lx in 0..16 {
+                        beds.push((((lx & 0xF) << 4 | (lz & 0xF)) as u8, (ctx.base_y + ly) as i16));
+                    }
+                }
             }
         }
-        DecodedPalette::Indexed(vals) => {
-            let mut palette: Vec<i32> = Vec::new();
-            let mut indices = Vec::with_capacity(vals.len());
-            let mut overflow = false;
-            let max_local_entries = 1usize << usize::from(highest_local_bits);
-            for &v in vals {
-                if let Some(pos) = palette.iter().position(|&p| p == v) {
-                    indices.push(pos as i32);
-                } else {
-                    if palette.len() >= max_local_entries {
-                        overflow = true;
+        sw.write_u8(0);
+        sw.write_varint(remap_bs_fast(ctx.bs_table, st));
+        if ctx.with_len_1_21_4 {
+            sw.write_varint(0);
+        }
+        return Ok(());
+    }
+
+    if bpe <= 8 {
+        let plen = sr.read_varint_len("palette_len")?;
+        let eff_plen = plen.min(256);
+        let mut orig_pal = [0i32; 256];
+        for slot in &mut orig_pal[..eff_plen] {
+            *slot = sr.read_varint()?;
+        }
+        for _ in eff_plen..plen {
+            let _ = sr.read_varint()?;
+        }
+        let b_in = usize::from(bpe);
+        let per_long_in = 64 / b_in;
+        let long_count_in = 4096usize.div_ceil(per_long_in);
+        let raw_longs = sr.read_bytes(long_count_in * 8)?;
+
+        if eff_plen == 0 {
+            sw.write_u8(0);
+            sw.write_varint(0);
+            if ctx.with_len_1_21_4 {
+                sw.write_varint(0);
+            }
+            return Ok(());
+        }
+
+        let mask_in = (1u64 << b_in) - 1;
+        if ctx.collect_beds && orig_pal[..eff_plen].iter().any(|&st| is_bed_26_4(st)) {
+            let mut block_i = 0usize;
+            for chunk in raw_longs.chunks_exact(8) {
+                let word = chunk.try_into().map_or(0, u64::from_be_bytes);
+                for j in 0..per_long_in {
+                    if block_i >= 4096 {
                         break;
                     }
-                    indices.push(palette.len() as i32);
-                    palette.push(v);
-                }
-            }
-            if !overflow && palette.len() == 1 {
-                w.write_u8(0);
-                w.write_varint(palette[0]);
-                if with_long_len_prefix {
-                    w.write_varint(0);
-                }
-            } else if !overflow {
-                let bpe = ceil_log2(palette.len()).max(min_local_bits);
-                w.write_u8(bpe);
-                w.write_varint(palette.len() as i32);
-                for p in palette {
-                    w.write_varint(p);
-                }
-                let longs = pack_values(&indices, bpe);
-                if with_long_len_prefix {
-                    w.write_varint(longs.len() as i32);
-                }
-                for l in longs {
-                    w.write_i64(l);
-                }
-            } else {
-                let gb = global_bits.max(1);
-                w.write_u8(gb);
-                let longs = pack_values(vals, gb);
-                if with_long_len_prefix {
-                    w.write_varint(longs.len() as i32);
-                }
-                for l in longs {
-                    w.write_i64(l);
+                    let p_idx = ((word >> (j * b_in)) & mask_in) as usize;
+                    if p_idx < eff_plen && is_bed_26_4(orig_pal[p_idx]) {
+                        push_bed_pos(beds, block_i, ctx.base_y);
+                    }
+                    block_i += 1;
                 }
             }
         }
+
+        let mut dedup_pal = [0i32; 256];
+        let mut dedup_len = 0usize;
+        let mut idx_remap = [0u8; 256];
+        let mut has_dup = false;
+        for (remap_slot, &orig_st) in idx_remap[..eff_plen].iter_mut().zip(&orig_pal[..eff_plen]) {
+            let mapped = remap_bs_fast(ctx.bs_table, orig_st);
+            if let Some(pos) = dedup_pal[..dedup_len].iter().position(|&p| p == mapped) {
+                *remap_slot = pos as u8;
+                has_dup = true;
+            } else {
+                *remap_slot = dedup_len as u8;
+                dedup_pal[dedup_len] = mapped;
+                dedup_len += 1;
+            }
+        }
+
+        if dedup_len == 1 {
+            sw.write_u8(0);
+            sw.write_varint(dedup_pal[0]);
+            if ctx.with_len_1_21_4 {
+                sw.write_varint(0);
+            }
+        } else if !has_dup && bpe >= 4 && ceil_log2(dedup_len).max(4) == bpe {
+            sw.write_u8(bpe);
+            sw.write_varint(dedup_len as i32);
+            for &p in &dedup_pal[..dedup_len] {
+                sw.write_varint(p);
+            }
+            if ctx.with_len_1_21_4 {
+                sw.write_varint(long_count_in as i32);
+            }
+            sw.write_bytes(raw_longs);
+        } else {
+            let new_bpe = ceil_log2(dedup_len).max(4);
+            sw.write_u8(new_bpe);
+            sw.write_varint(dedup_len as i32);
+            for &p in &dedup_pal[..dedup_len] {
+                sw.write_varint(p);
+            }
+            let b_out = usize::from(new_bpe);
+            let per_long_out = 64 / b_out;
+            let long_count_out = 4096usize.div_ceil(per_long_out);
+            if ctx.with_len_1_21_4 {
+                sw.write_varint(long_count_out as i32);
+            }
+            let mut out_word = 0u64;
+            let mut out_j = 0usize;
+            let mut block_i = 0usize;
+            for chunk in raw_longs.chunks_exact(8) {
+                let in_word = chunk.try_into().map_or(0, u64::from_be_bytes);
+                for j in 0..per_long_in {
+                    if block_i >= 4096 {
+                        break;
+                    }
+                    let p_idx = ((in_word >> (j * b_in)) & mask_in) as usize;
+                    let new_idx = if p_idx < eff_plen {
+                        u64::from(idx_remap[p_idx])
+                    } else {
+                        u64::from(idx_remap[0])
+                    };
+                    out_word |= new_idx << (out_j * b_out);
+                    out_j += 1;
+                    if out_j == per_long_out {
+                        sw.write_i64(out_word as i64);
+                        out_word = 0;
+                        out_j = 0;
+                    }
+                    block_i += 1;
+                }
+            }
+            if out_j > 0 {
+                sw.write_i64(out_word as i64);
+            }
+        }
+        return Ok(());
+    }
+
+    // Direct 26.4 block states (16 bits/entry -> 4 entries/long -> 1024 longs)
+    let per_long_in = 64 / 16;
+    let long_count_in = 4096usize.div_ceil(per_long_in);
+    let raw_longs = sr.read_bytes(long_count_in * 8)?;
+    let mut vals = [0i32; 4096];
+    let mut block_i = 0usize;
+    for chunk in raw_longs.chunks_exact(8) {
+        let word = chunk.try_into().map_or(0, u64::from_be_bytes);
+        for j in 0..per_long_in {
+            if block_i >= 4096 {
+                break;
+            }
+            let raw_st = ((word >> (j * 16)) & 0xFFFF) as i32;
+            if ctx.collect_beds && is_bed_26_4(raw_st) {
+                push_bed_pos(beds, block_i, ctx.base_y);
+            }
+            vals[block_i] = remap_bs_fast(ctx.bs_table, raw_st);
+            block_i += 1;
+        }
+    }
+
+    const HT_SIZE: usize = 512;
+    const HT_MASK: usize = 511;
+    let mut ht_keys = [-1i32; HT_SIZE];
+    let mut ht_vals = [0u8; HT_SIZE];
+    let mut pal = [0i32; 256];
+    let mut pal_len = 0usize;
+    let mut idxs = [0u8; 4096];
+    let mut overflow = false;
+
+    for (i, &v) in vals.iter().enumerate() {
+        let mut h = ((v as u32).wrapping_mul(0x9E37_79B9) >> 23) as usize & HT_MASK;
+        loop {
+            let k = ht_keys[h];
+            if k == v {
+                idxs[i] = ht_vals[h];
+                break;
+            }
+            if k == -1 {
+                if pal_len >= 256 {
+                    overflow = true;
+                    break;
+                }
+                ht_keys[h] = v;
+                ht_vals[h] = pal_len as u8;
+                pal[pal_len] = v;
+                idxs[i] = pal_len as u8;
+                pal_len += 1;
+                break;
+            }
+            h = (h + 1) & HT_MASK;
+        }
+        if overflow {
+            break;
+        }
+    }
+
+    if !overflow && pal_len == 1 {
+        sw.write_u8(0);
+        sw.write_varint(pal[0]);
+        if ctx.with_len_1_21_4 {
+            sw.write_varint(0);
+        }
+    } else if !overflow {
+        let new_bpe = ceil_log2(pal_len).max(4);
+        sw.write_u8(new_bpe);
+        sw.write_varint(pal_len as i32);
+        for &p in &pal[..pal_len] {
+            sw.write_varint(p);
+        }
+        write_packed_u8_indices(sw, &idxs, new_bpe, ctx.with_len_1_21_4);
+    } else {
+        let gb = ctx.target_global_bits.max(1);
+        sw.write_u8(gb);
+        write_packed_i32_values(sw, &vals, gb, ctx.with_len_1_21_4);
+    }
+    Ok(())
+}
+
+#[inline]
+fn sample_biome_point(
+    raw_longs: &[u8],
+    idx16: usize,
+    per_long: usize,
+    bpe: usize,
+    mask: u64,
+) -> usize {
+    let li = idx16 / per_long;
+    let bi = (idx16 % per_long) * bpe;
+    let off = li * 8;
+    let word = raw_longs
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .map_or(0, u64::from_be_bytes);
+    ((word >> bi) & mask) as usize
+}
+
+fn write_biome_64_container(
+    sw: &mut BufWriter,
+    shrunk: &[i32; 64],
+    biome_global_bits: u8,
+    with_len_1_21_4: bool,
+) {
+    let mut pal = [0i32; 8];
+    let mut pal_len = 0usize;
+    let mut idxs = [0u8; 64];
+    let mut overflow = false;
+    for (i, &b) in shrunk.iter().enumerate() {
+        if let Some(pos) = pal[..pal_len].iter().position(|&p| p == b) {
+            idxs[i] = pos as u8;
+        } else if pal_len >= 8 {
+            overflow = true;
+            break;
+        } else {
+            idxs[i] = pal_len as u8;
+            pal[pal_len] = b;
+            pal_len += 1;
+        }
+    }
+
+    if !overflow && pal_len == 1 {
+        sw.write_u8(0);
+        sw.write_varint(pal[0]);
+        if with_len_1_21_4 {
+            sw.write_varint(0);
+        }
+    } else if !overflow {
+        let bpe = ceil_log2(pal_len).max(1);
+        sw.write_u8(bpe);
+        sw.write_varint(pal_len as i32);
+        for &p in &pal[..pal_len] {
+            sw.write_varint(p);
+        }
+        write_packed_u8_indices(sw, &idxs, bpe, with_len_1_21_4);
+    } else {
+        let gb = biome_global_bits.max(1);
+        sw.write_u8(gb);
+        write_packed_i32_values(sw, shrunk, gb, with_len_1_21_4);
     }
 }
 
-fn shrink_biomes_26_4(vals_16: &[i32]) -> Vec<i32> {
-    let mut out = Vec::with_capacity(64);
+fn shrink_biome_container_26_4(
+    sr: &mut BufReader<'_>,
+    sw: &mut BufWriter,
+    biome_global_bits: u8,
+    with_len_1_21_4: bool,
+) -> Result<(), CodecError> {
+    let bbpe = sr.read_u8()?;
+    if bbpe == 0 {
+        let b = sr.read_varint()?;
+        sw.write_u8(0);
+        sw.write_varint(b);
+        if with_len_1_21_4 {
+            sw.write_varint(0);
+        }
+        return Ok(());
+    }
+
+    let is_direct = bbpe > 8;
+    let mut pal = [0i32; 256];
+    let eff_plen = if !is_direct {
+        let plen = sr.read_varint_len("biome_palette_len")?;
+        let eff = plen.min(256);
+        for slot in &mut pal[..eff] {
+            *slot = sr.read_varint()?;
+        }
+        for _ in eff..plen {
+            let _ = sr.read_varint()?;
+        }
+        eff
+    } else {
+        0
+    };
+
+    let bits = if is_direct {
+        usize::from(biome_global_bits.max(1))
+    } else {
+        usize::from(bbpe)
+    };
+    let per_long = 64 / bits;
+    let long_count = 4096usize.div_ceil(per_long);
+    let raw_longs = sr.read_bytes(long_count * 8)?;
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
+
+    let mut shrunk = [0i32; 64];
+    let mut out_i = 0usize;
     for y in 0..4 {
+        let sy = y * 4 + 2;
         for z in 0..4 {
+            let sz = z * 4 + 2;
             for x in 0..4 {
                 let sx = x * 4 + 2;
-                let sy = y * 4 + 2;
-                let sz = z * 4 + 2;
                 let idx16 = (sy << 8) | (sz << 4) | sx;
-                out.push(vals_16.get(idx16).copied().unwrap_or(0));
+                let raw_v = sample_biome_point(raw_longs, idx16, per_long, bits, mask);
+                shrunk[out_i] = if is_direct {
+                    raw_v as i32
+                } else if raw_v < eff_plen {
+                    pal[raw_v]
+                } else {
+                    0
+                };
+                out_i += 1;
             }
         }
     }
-    out
+
+    write_biome_64_container(sw, &shrunk, biome_global_bits, with_len_1_21_4);
+    Ok(())
 }
 
 pub fn translate_level_chunk_with_light(
@@ -241,9 +484,8 @@ pub fn translate_level_chunk_with_light(
             w.write_varint(r.read_varint()?);
             let long_len = r.read_varint_len("heightmap_longs")?;
             w.write_varint(long_len as i32);
-            for _ in 0..long_len {
-                w.write_i64(r.read_i64()?);
-            }
+            let byte_len = long_len.checked_mul(8).ok_or(CodecError::UnexpectedEof)?;
+            w.write_bytes(r.read_bytes(byte_len)?);
         }
     }
 
@@ -259,6 +501,7 @@ pub fn translate_level_chunk_with_light(
     let with_len_1_21_4 = target <= Version::V1_21_4;
     let mut bed_positions: Vec<(u8, i16)> = Vec::new();
     let collect_beds = target <= Version::V26_1;
+    let bs_table = mappings::block_state_table(target);
 
     for sec_idx in 0..y_sections {
         if sr.remaining() == 0 {
@@ -271,66 +514,15 @@ pub fn translate_level_chunk_with_light(
             sw.write_i16(fluid_count);
         }
 
-        // Block states (26.4: 4096 entries, local 4..8, direct 16b, no long len)
-        let (_bpe, blocks, _pal) = read_paletted_container_26_4(&mut sr, 4096, 8, 16)?;
-        let mapped_blocks = match blocks {
-            DecodedPalette::Single(st) => {
-                if collect_beds && is_bed_26_4(st) {
-                    let base_y = conn.current_dim_min_y + (sec_idx as i32 * 16);
-                    for ly in 0..16 {
-                        for lz in 0..16 {
-                            for lx in 0..16 {
-                                bed_positions.push((
-                                    ((lx & 0xF) << 4 | (lz & 0xF)) as u8,
-                                    (base_y + ly) as i16,
-                                ));
-                            }
-                        }
-                    }
-                }
-                DecodedPalette::Single(mappings::remap_block_state(st, target))
-            }
-            DecodedPalette::Indexed(vals) => {
-                let mut out = Vec::with_capacity(4096);
-                let base_y = conn.current_dim_min_y + (sec_idx as i32 * 16);
-                for (i, st) in vals.into_iter().enumerate() {
-                    if collect_beds && is_bed_26_4(st) {
-                        let lx = i & 0xF;
-                        let lz = (i >> 4) & 0xF;
-                        let ly = (i >> 8) & 0xF;
-                        bed_positions.push((((lx << 4) | lz) as u8, (base_y + ly as i32) as i16));
-                    }
-                    out.push(mappings::remap_block_state(st, target));
-                }
-                DecodedPalette::Indexed(out)
-            }
-        };
-        write_paletted_container_for_target(
-            &mut sw,
-            &mapped_blocks,
-            4,
-            8,
-            target_block_global_bits,
+        let sec_ctx = BlockSectionCtx {
+            bs_table,
+            target_global_bits: target_block_global_bits,
             with_len_1_21_4,
-        );
-
-        // Biomes (26.4: 4096 entries, local 1..8, direct biome_global_bits, no long len)
-        let (_bbpe, biomes, _bpal) =
-            read_paletted_container_26_4(&mut sr, 4096, 8, biome_global_bits)?;
-        let out_biomes = match biomes {
-            DecodedPalette::Single(b) => DecodedPalette::Single(b),
-            DecodedPalette::Indexed(vals_16) => {
-                DecodedPalette::Indexed(shrink_biomes_26_4(&vals_16))
-            }
+            collect_beds,
+            base_y: conn.current_dim_min_y + (sec_idx as i32 * 16),
         };
-        write_paletted_container_for_target(
-            &mut sw,
-            &out_biomes,
-            1,
-            3,
-            biome_global_bits,
-            with_len_1_21_4,
-        );
+        translate_block_section_26_4(&mut sr, &mut sw, &sec_ctx, &mut bed_positions)?;
+        shrink_biome_container_26_4(&mut sr, &mut sw, biome_global_bits, with_len_1_21_4)?;
     }
 
     w.write_byte_array(sw.as_slice());
@@ -399,20 +591,7 @@ pub fn translate_chunks_biomes(
             if br.remaining() == 0 {
                 break;
             }
-            let (_bpe, biomes, _) =
-                read_paletted_container_26_4(&mut br, 4096, 8, biome_global_bits)?;
-            let shrunk = match biomes {
-                DecodedPalette::Single(b) => DecodedPalette::Single(b),
-                DecodedPalette::Indexed(vals) => DecodedPalette::Indexed(shrink_biomes_26_4(&vals)),
-            };
-            write_paletted_container_for_target(
-                &mut bw,
-                &shrunk,
-                1,
-                3,
-                biome_global_bits,
-                with_len,
-            );
+            shrink_biome_container_26_4(&mut br, &mut bw, biome_global_bits, with_len)?;
         }
         w.write_i64(key);
         w.write_byte_array(bw.as_slice());
@@ -434,16 +613,16 @@ fn translate_light_data(
         if target <= Version::V26_2 {
             convert_bitset_26_3_to_legacy(r, w)?;
         } else {
-            let bytes = r.read_byte_array()?;
-            w.write_byte_array(&bytes);
+            let len = r.read_varint_len("light_bitset_bytes")?;
+            w.write_byte_array(r.read_bytes(len)?);
         }
     }
     for _ in 0..2 {
         let arr_count = r.read_varint_len("light_arrays")?;
         w.write_varint(arr_count as i32);
         for _ in 0..arr_count {
-            let arr = r.read_byte_array()?;
-            w.write_byte_array(&arr);
+            let len = r.read_varint_len("light_array")?;
+            w.write_byte_array(r.read_bytes(len)?);
         }
     }
     Ok(())

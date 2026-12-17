@@ -1226,20 +1226,21 @@ pub fn translate_set_entity_data(
         }
         if entity_26_4::ABSTRACT_MINECART.contains(&entity_type) {
             let mut has_custom = false;
-            for (idx, tid, val) in &mut entries {
+            entries.retain_mut(|(idx, tid, val)| {
                 if *idx == 11
-                    && let EntityDataVal::OptBlockState(st) = val
+                    && let EntityDataVal::OptBlockState(st) = *val
                 {
-                    let mapped = if *st == 0 {
-                        0
-                    } else {
-                        has_custom = true;
-                        mappings::remap_block_state(*st, target)
-                    };
+                    if st == 0 {
+                        return false;
+                    }
+                    has_custom = true;
+                    let mapped = mappings::remap_block_state(st, target);
                     *tid = 1;
                     *val = EntityDataVal::VarInt(mapped);
                 }
-            }
+                true
+            });
+            shift_indices_up(&mut entries, 13);
             if has_custom {
                 entries.push((13, 8, EntityDataVal::Bool(true)));
             }
@@ -1288,11 +1289,6 @@ pub fn translate_set_entity_data(
         }
         if entity_type == entity_26_4::TURTLE {
             shift_indices_up(&mut entries, 17);
-            for (idx, _, _) in &mut entries {
-                if *idx >= 20 {
-                    *idx = idx.saturating_add(3);
-                }
-            }
         }
         if entity_type == entity_26_4::CHICKEN || entity_type == entity_26_4::COW {
             entries.retain(|(idx, _, _)| *idx != 17);

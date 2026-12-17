@@ -1114,18 +1114,17 @@ fn write_component_for_target(
                     partial_ids.push(r.read_varint()?);
                 }
                 if target >= Version::V1_21_5 {
-                    w.write_varint(exact_buf.len() as i32);
-                    for (cid, bytes) in exact_buf {
-                        let mapped = mappings::remap_data_component_n2o(cid, target);
-                        if mapped >= 0 {
-                            w.write_varint(mapped);
-                            write_component_for_target(cid, &bytes, target, &[], w)?;
-                        } else {
-                            // exact list length already emitted: fallback custom_data impossible here,
-                            // so exact components from Pumpkin are kept or pre-filtered above.
-                            w.write_varint(0);
-                            write_nameless(w, Some(&NbtTag::empty_compound()));
-                        }
+                    let filtered_exact: Vec<(i32, i32, Vec<u8>)> = exact_buf
+                        .into_iter()
+                        .filter_map(|(cid, bytes)| {
+                            let mapped = mappings::remap_data_component_n2o(cid, target);
+                            (mapped >= 0).then_some((cid, mapped, bytes))
+                        })
+                        .collect();
+                    w.write_varint(filtered_exact.len() as i32);
+                    for (cid, mapped, bytes) in filtered_exact {
+                        w.write_varint(mapped);
+                        write_component_for_target(cid, &bytes, target, &[], w)?;
                     }
                     w.write_varint(partial_ids.len() as i32);
                     for pid in partial_ids {
@@ -1349,8 +1348,8 @@ fn write_component_for_target(
                     }
                 }
             } else {
-                // <= 26.2: VarInt list of 4 item IDs (default brick = 955? use item_id from template)
-                let brick_26_4 = 955; // fallback mapped brick below
+                // <= 26.2: VarInt list of 4 item IDs (default brick = 1166 in 26.4)
+                let brick_26_4 = 1166;
                 w.write_varint(4);
                 for s in &sides {
                     let raw_item = if let Some(bytes) = s {

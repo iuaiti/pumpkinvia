@@ -213,6 +213,21 @@ fn remap_tag_ids(bare_reg: &str, ids: &[i32], target: Version) -> Vec<i32> {
     out
 }
 
+fn registry_needs_mutation(bare_reg: &str, target: Version) -> bool {
+    if bare_reg.ends_with("_sound_variant") {
+        return true;
+    }
+    match bare_reg {
+        "dimension_type" | "worldgen/biome" | "enchantment" | "timeline" | "jukebox_song"
+        | "instrument" => true,
+        "trim_material" => target <= Version::V26_2,
+        "wolf_variant" | "frog_variant" | "chicken_variant" | "cow_variant" | "pig_variant"
+        | "cat_variant" => target <= Version::V1_21_11,
+        "trim_pattern" | "painting_variant" | "dialog" => target <= Version::V1_21_9,
+        _ => false,
+    }
+}
+
 fn translate_registry_data(
     mapped_id: i32,
     payload: &[u8],
@@ -226,6 +241,16 @@ fn translate_registry_data(
         .unwrap_or(&registry_id);
     if REMOVED_REGISTRIES[target.index()].contains(&bare_reg) {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
+    }
+    if !registry_needs_mutation(bare_reg, target) {
+        if mapped_id == cb_config::REGISTRY_DATA {
+            return Ok(PacketAction::Pass);
+        }
+        return Ok(PacketAction::Rewrite {
+            packet_id: mapped_id,
+            payload: payload.to_vec(),
+            extras: Vec::new(),
+        });
     }
 
     let count = r.read_varint_len("registry_entries")?;
@@ -372,9 +397,17 @@ fn mutate_particle_nbt(particle: &mut NbtTag, target: Version) {
 
 fn mutate_sound_holder_nbt(tag: &mut NbtTag, target: Version) {
     match tag {
-        NbtTag::String(s) => {
-            *s = mappings::remap_sound_name(s, target);
-        }
+        NbtTag::String(s) => match mappings::remap_name("sounds", s, target) {
+            Some(mapped) => *s = mapped,
+            None => {
+                let mut compound = NbtTag::empty_compound();
+                compound.insert(
+                    "sound_id",
+                    NbtTag::String("minecraft:intentionally_empty".to_owned()),
+                );
+                *tag = compound;
+            }
+        },
         NbtTag::Compound(_) => {
             if let Some(sid) = tag.get_str("sound_id").map(str::to_owned) {
                 tag.insert(
@@ -526,6 +559,9 @@ fn mutate_registry_nbt(bare_reg: &str, entry_id: &str, root: &mut NbtTag, target
             }
         }
         "wolf_variant" => {
+            if target <= Version::V1_21_11 {
+                root.remove("baby_assets");
+            }
             if target <= Version::V1_21_4 {
                 if let Some(assets) = root.remove("assets") {
                     if let Some(w) = assets.get("wild").cloned() {
@@ -541,35 +577,48 @@ fn mutate_registry_nbt(bare_reg: &str, entry_id: &str, root: &mut NbtTag, target
                 root.insert("biomes", NbtTag::List(8, Vec::new()));
             }
         }
-        "wolf_sound_variant" => {
-            if target <= Version::V1_21_11 {
+        _ if bare_reg.ends_with("_sound_variant") => {
+            if let Some(entries) = root.as_compound_mut() {
+                for (_, val) in entries.iter_mut() {
+                    if let Some(sub) = val.as_compound_mut() {
+                        for (_, sound_val) in sub.iter_mut() {
+                            mutate_sound_holder_nbt(sound_val, target);
+                        }
+                    } else {
+                        mutate_sound_holder_nbt(val, target);
+                    }
+                }
+            }
+            if bare_reg == "wolf_sound_variant" && target <= Version::V1_21_11 {
                 root.remove("baby_sounds");
                 if let Some(NbtTag::Compound(adult)) = root.remove("adult_sounds") {
-                    for (k, mut v) in adult {
-                        mutate_sound_holder_nbt(&mut v, target);
+                    for (k, v) in adult {
                         root.insert(k, v);
                     }
                 }
             }
         }
         "frog_variant" | "chicken_variant" | "cow_variant" | "pig_variant" => {
-            if target <= Version::V1_21_11
-                && let Some(asset) = root.get_str("asset_id").map(str::to_owned)
-            {
-                let mob = bare_reg.strip_suffix("_variant").unwrap_or("");
-                let needle = format!("{mob}_");
-                if asset.contains(&needle) {
-                    let rewritten = format!("{}_{mob}", asset.replacen(&needle, "", 1));
-                    root.insert("asset_id", NbtTag::String(rewritten));
+            if target <= Version::V1_21_11 {
+                root.remove("baby_asset_id");
+                if let Some(asset) = root.get_str("asset_id").map(str::to_owned) {
+                    let mob = bare_reg.strip_suffix("_variant").unwrap_or("");
+                    let needle = format!("{mob}_");
+                    if asset.contains(&needle) {
+                        let rewritten = format!("{}_{mob}", asset.replacen(&needle, "", 1));
+                        root.insert("asset_id", NbtTag::String(rewritten));
+                    }
                 }
             }
         }
         "cat_variant" => {
-            if target <= Version::V1_21_11
-                && let Some(asset) = root.get_str("asset_id").map(str::to_owned)
-                && asset.contains("cat_")
-            {
-                root.insert("asset_id", NbtTag::String(asset.replacen("cat_", "", 1)));
+            if target <= Version::V1_21_11 {
+                root.remove("baby_asset_id");
+                if let Some(asset) = root.get_str("asset_id").map(str::to_owned)
+                    && asset.contains("cat_")
+                {
+                    root.insert("asset_id", NbtTag::String(asset.replacen("cat_", "", 1)));
+                }
             }
         }
         "jukebox_song" => {
@@ -913,6 +962,143 @@ fn mutate_enchantment_effects_nbt(tag: &mut NbtTag, target: Version) {
     }
 }
 
+fn replace_with_always_true(cond: &mut NbtTag) {
+    *cond = NbtTag::empty_compound();
+    cond.insert("condition", NbtTag::String("minecraft:all_of".to_owned()));
+    cond.insert("terms", NbtTag::List(10, Vec::new()));
+}
+
+fn is_number_tag(tag: &NbtTag) -> bool {
+    matches!(
+        tag,
+        NbtTag::Byte(_)
+            | NbtTag::Short(_)
+            | NbtTag::Int(_)
+            | NbtTag::Long(_)
+            | NbtTag::Float(_)
+            | NbtTag::Double(_)
+    )
+}
+
+fn number_tag_as_i32(tag: &NbtTag) -> Option<i32> {
+    match tag {
+        NbtTag::Byte(v) => Some(i32::from(*v)),
+        NbtTag::Short(v) => Some(i32::from(*v)),
+        NbtTag::Int(v) => Some(*v),
+        NbtTag::Long(v) => Some(*v as i32),
+        NbtTag::Float(v) => Some(v.round() as i32),
+        NbtTag::Double(v) => Some(v.round() as i32),
+        _ => None,
+    }
+}
+
+fn convert_field(
+    tag: &mut NbtTag,
+    key: &str,
+    new_key: &str,
+    converter: fn(NbtTag) -> Option<NbtTag>,
+) -> bool {
+    let Some(val) = tag.remove(key) else {
+        return true;
+    };
+    let Some(converted) = converter(val) else {
+        return false;
+    };
+    tag.insert(new_key, converted);
+    true
+}
+
+fn to_number_provider(mut tag: NbtTag) -> Option<NbtTag> {
+    if is_number_tag(&tag) {
+        return Some(tag);
+    }
+    tag.as_compound()?;
+    let ptype = tag.get_str("type").unwrap_or("").to_owned();
+    let bare = ptype.strip_prefix("minecraft:").unwrap_or(&ptype);
+    match bare {
+        "constant" | "enchantment_level" | "environment_attribute" => Some(tag),
+        "storage" | "score" => {
+            tag.remove("fallback");
+            Some(tag)
+        }
+        "uniform" => {
+            if convert_field(&mut tag, "min", "min", to_number_provider)
+                && convert_field(&mut tag, "max", "max", to_number_provider)
+            {
+                Some(tag)
+            } else {
+                None
+            }
+        }
+        "binomial" => {
+            if convert_field(&mut tag, "n", "n", to_number_provider)
+                && convert_field(&mut tag, "p", "p", to_number_provider)
+            {
+                Some(tag)
+            } else {
+                None
+            }
+        }
+        "add" => {
+            tag.insert("type", NbtTag::String("minecraft:sum".to_owned()));
+            if convert_field(&mut tag, "inputs", "summands", to_number_provider_list) {
+                Some(tag)
+            } else {
+                None
+            }
+        }
+        "from_int" | "from_float" | "round" => {
+            let input = tag.remove("input")?;
+            to_number_provider(input)
+        }
+        _ => None,
+    }
+}
+
+fn to_number_provider_list(tag: NbtTag) -> Option<NbtTag> {
+    let elems = match tag {
+        NbtTag::List(_, items) => items,
+        single => vec![single],
+    };
+    let mut out = Vec::with_capacity(elems.len());
+    for elem in elems {
+        let prov = to_number_provider(elem)?;
+        if matches!(prov, NbtTag::Compound(_)) {
+            out.push(prov);
+        } else {
+            let mut constant = NbtTag::empty_compound();
+            constant.insert("type", NbtTag::String("minecraft:constant".to_owned()));
+            constant.insert("value", prov);
+            out.push(constant);
+        }
+    }
+    Some(NbtTag::List(10, out))
+}
+
+fn to_int_range(mut tag: NbtTag) -> Option<NbtTag> {
+    if is_number_tag(&tag) {
+        return match tag {
+            NbtTag::Int(_) => Some(tag),
+            other => number_tag_as_i32(&other).map(NbtTag::Int),
+        };
+    }
+    tag.as_compound()?;
+    if tag.get("type").is_some() {
+        let val = to_number_provider(tag)?;
+        let mut exact = NbtTag::empty_compound();
+        exact.insert("min", val.clone());
+        exact.insert("max", val);
+        return Some(exact);
+    }
+    if convert_field(&mut tag, "min", "min", to_number_provider)
+        && convert_field(&mut tag, "max", "max", to_number_provider)
+    {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
 fn mutate_loot_condition(cond: &mut NbtTag, target: Version) {
     match cond {
         NbtTag::List(_, items) => {
@@ -928,43 +1114,66 @@ fn mutate_loot_condition(cond: &mut NbtTag, target: Version) {
                 }
                 let cname = cond.get_str("condition").unwrap_or("").to_owned();
                 let bare = cname.strip_prefix("minecraft:").unwrap_or(&cname);
-                if bare == "damage_source_properties"
-                    && let Some(pred) = cond.get_mut("predicate")
-                    && let Some(NbtTag::List(_, tags)) = pred.get_mut("tags")
-                {
-                    for t in tags {
-                        if let Some(id) = t.get_str("id").map(str::to_owned) {
-                            t.insert(
-                                "id",
-                                NbtTag::String(id.strip_prefix('#').unwrap_or(&id).to_owned()),
-                            );
+                match bare {
+                    "damage_source_properties" => {
+                        if let Some(pred) = cond.get_mut("predicate")
+                            && let Some(NbtTag::List(_, tags)) = pred.get_mut("tags")
+                        {
+                            for t in tags {
+                                if let Some(id) = t.get_str("id").map(str::to_owned) {
+                                    t.insert(
+                                        "id",
+                                        NbtTag::String(
+                                            id.strip_prefix('#').unwrap_or(&id).to_owned(),
+                                        ),
+                                    );
+                                }
+                            }
                         }
                     }
-                } else if bare == "match_block" {
-                    let single_block = cond
-                        .get_str("blocks")
-                        .filter(|b| !b.starts_with('#'))
-                        .map(str::to_owned);
-                    if let Some(bname) = single_block {
+                    "match_block" => {
+                        let single_block = cond
+                            .get_str("blocks")
+                            .filter(|b| !b.starts_with('#'))
+                            .map(str::to_owned);
+                        if let Some(bname) = single_block {
+                            cond.insert(
+                                "condition",
+                                NbtTag::String("minecraft:block_state_property".to_owned()),
+                            );
+                            cond.remove("blocks");
+                            cond.insert("block", NbtTag::String(bname));
+                            cond.rename_key("state", "properties");
+                        } else {
+                            replace_with_always_true(cond);
+                            return;
+                        }
+                    }
+                    "int_value_check" | "float_value_check" => {
                         cond.insert(
                             "condition",
-                            NbtTag::String("minecraft:block_state_property".to_owned()),
+                            NbtTag::String("minecraft:value_check".to_owned()),
                         );
-                        cond.remove("blocks");
-                        cond.insert("block", NbtTag::String(bname));
-                        cond.rename_key("state", "properties");
-                    } else {
-                        *cond = NbtTag::empty_compound();
-                        cond.insert("condition", NbtTag::String("minecraft:all_of".to_owned()));
-                        cond.insert("terms", NbtTag::List(10, Vec::new()));
-                        return;
+                        if !convert_field(cond, "value", "value", to_number_provider)
+                            || !convert_field(cond, "test", "range", to_int_range)
+                        {
+                            replace_with_always_true(cond);
+                            return;
+                        }
                     }
-                } else if bare == "int_value_check" || bare == "float_value_check" {
-                    cond.insert(
-                        "condition",
-                        NbtTag::String("minecraft:value_check".to_owned()),
-                    );
-                    cond.rename_key("test", "range");
+                    "time_check" => {
+                        if !convert_field(cond, "value", "value", to_int_range) {
+                            replace_with_always_true(cond);
+                            return;
+                        }
+                    }
+                    "random_chance" => {
+                        if !convert_field(cond, "chance", "chance", to_number_provider) {
+                            replace_with_always_true(cond);
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
             }
             let cname = cond
@@ -976,8 +1185,17 @@ fn mutate_loot_condition(cond: &mut NbtTag, target: Version) {
             if bare == "entity_properties"
                 && let Some(pred) = cond.get_mut("predicate")
             {
-                if target <= Version::V26_1 && !pred.rename_key("minecraft:entity_type", "type") {
-                    pred.rename_key("entity_type", "type");
+                if target <= Version::V26_1 {
+                    if !pred.rename_key("minecraft:entity_type", "type") {
+                        pred.rename_key("entity_type", "type");
+                    }
+                    if let Some(entries) = pred.as_compound_mut() {
+                        for (k, _) in entries.iter_mut() {
+                            if let Some(stripped) = k.strip_prefix("minecraft:") {
+                                *k = stripped.to_owned();
+                            }
+                        }
+                    }
                 }
                 for key in ["type", "entity_type", "minecraft:entity_type"] {
                     if let Some(NbtTag::String(et)) = pred.get(key).cloned()

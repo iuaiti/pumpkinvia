@@ -4,7 +4,9 @@ use pumpkinvia_core::codec::{
     BufReader, BufWriter, ceil_log2, convert_bitset_26_3_to_legacy, decode_block_pos,
     encode_block_pos, legacy_i16_to_vel, vel_to_legacy_i16,
 };
-use pumpkinvia_core::generated::ids::{BED_STATE_MIN_26_4, arg_26_4, comp_26_4, entity_26_4};
+use pumpkinvia_core::generated::ids::{
+    BED_STATE_MIN_26_4, BLOCK_STATE_COUNTS, arg_26_4, comp_26_4, entity_26_4,
+};
 use pumpkinvia_core::generated::packets::{cb_config, cb_play, sb_config, sb_play};
 use pumpkinvia_core::items;
 use pumpkinvia_core::mappings;
@@ -973,4 +975,818 @@ fn serverbound_play_translations() {
         }
         other => panic!("expected SIGN_UPDATE, got {other:?}"),
     }
+}
+
+fn build_login_26_4_payload(entity_id: i32) -> Vec<u8> {
+    let mut w = BufWriter::new();
+    w.write_i32(entity_id);
+    w.write_bool(false);
+    w.write_varint(1);
+    w.write_string("minecraft:overworld");
+    w.write_varint(20);
+    w.write_varint(10);
+    w.write_varint(10);
+    w.write_bool(false);
+    w.write_bool(true);
+    w.write_bool(false);
+    w.write_varint(0);
+    w.write_string("minecraft:overworld");
+    w.write_varint(0);
+    w.write_varint(0);
+    w.write_bool(false);
+    w.write_bool(false);
+    w.write_varint(0);
+    w.write_varint(63);
+    w.write_bool(false);
+    w.write_bool(false);
+    w.into_vec()
+}
+
+fn build_respawn_26_4_payload() -> Vec<u8> {
+    let mut w = BufWriter::new();
+    w.write_varint(0);
+    w.write_string("minecraft:overworld");
+    w.write_varint(0);
+    w.write_varint(1);
+    w.write_bool(false);
+    w.write_bool(false);
+    w.write_varint(0);
+    w.write_varint(63);
+    w.write_u8(3);
+    w.into_vec()
+}
+
+#[derive(Debug, PartialEq)]
+enum DecodedMetaVal {
+    Byte(i8),
+    VarInt(i32),
+    Float(f32),
+    String(String),
+    Bool(bool),
+}
+
+fn decode_simple_entity_data(payload: &[u8]) -> (i32, Vec<(u8, i32, DecodedMetaVal)>) {
+    let mut r = BufReader::new(payload);
+    let eid = r.read_varint().unwrap();
+    let mut entries = Vec::new();
+    loop {
+        let idx = r.read_u8().unwrap();
+        if idx == 0xFF {
+            break;
+        }
+        let tid = r.read_varint().unwrap();
+        let val = match tid {
+            0 => DecodedMetaVal::Byte(r.read_i8().unwrap()),
+            1 | 38 | 42 => DecodedMetaVal::VarInt(r.read_varint().unwrap()),
+            3 => DecodedMetaVal::Float(r.read_f32().unwrap()),
+            4 => DecodedMetaVal::String(r.read_string().unwrap()),
+            8 => DecodedMetaVal::Bool(r.read_bool().unwrap()),
+            other => panic!("unexpected metadata type id {other} at idx {idx}"),
+        };
+        entries.push((idx, tid, val));
+    }
+    assert_eq!(r.remaining(), 0);
+    (eid, entries)
+}
+
+#[test]
+fn self_player_login_and_metadata_all_versions() {
+    let login_payload = build_login_26_4_payload(42);
+
+    let mut md = BufWriter::new();
+    md.write_varint(42);
+    md.write_u8(15); // main_hand (HumanoidArm=42)
+    md.write_varint(42);
+    md.write_varint(1);
+    md.write_u8(16); // skin_parts (Byte=0)
+    md.write_varint(0);
+    md.write_i8(0x7F);
+    md.write_u8(17); // absorption (Float=3)
+    md.write_varint(3);
+    md.write_f32(4.0);
+    md.write_u8(18); // score (VarInt=1)
+    md.write_varint(1);
+    md.write_varint(100);
+    md.write_u8(0xFF);
+    let md_payload = md.into_vec();
+
+    for v in Version::ALL {
+        let reg = ConnRegistry::new();
+        let cid = 700 + v.index() as u64;
+        assert!(matches!(
+            translate_play_clientbound(&reg, cid, v, cb_play::LOGIN, &login_payload).unwrap(),
+            PacketAction::Rewrite { .. }
+        ));
+
+        let act =
+            translate_play_clientbound(&reg, cid, v, cb_play::SET_ENTITY_DATA, &md_payload)
+                .unwrap();
+        let PacketAction::Rewrite { payload, .. } = act else {
+            panic!("expected Rewrite for {v:?}");
+        };
+        let (eid, entries) = decode_simple_entity_data(&payload);
+        assert_eq!(eid, 42);
+
+        if v <= Version::V1_21_7 {
+            assert!(entries.contains(&(15, 3, DecodedMetaVal::Float(4.0))));
+            assert!(entries.contains(&(16, 1, DecodedMetaVal::VarInt(100))));
+            assert!(entries.contains(&(17, 0, DecodedMetaVal::Byte(0x7F))));
+            assert!(entries.contains(&(18, 0, DecodedMetaVal::Byte(1))));
+        } else if v == Version::V1_21_9 {
+            assert!(entries.contains(&(15, 0, DecodedMetaVal::Byte(1))));
+            assert!(entries.contains(&(16, 0, DecodedMetaVal::Byte(0x7F))));
+        } else {
+            let expected_arm_tid = if v == Version::V1_21_11 { 38 } else { 42 };
+            assert!(entries.contains(&(15, expected_arm_tid, DecodedMetaVal::VarInt(1))));
+            assert!(entries.contains(&(16, 0, DecodedMetaVal::Byte(0x7F))));
+        }
+    }
+
+    // RESPAWN clears non-player entities while preserving client_entity_id -> PLAYER
+    let reg = ConnRegistry::new();
+    let _ =
+        translate_play_clientbound(&reg, 750, Version::V1_21_4, cb_play::LOGIN, &login_payload)
+            .unwrap();
+    reg.with_conn(750, Version::V1_21_4, |c| {
+        c.entity_types.insert(999, entity_26_4::BEE);
+        c.saddled_entities.insert(999);
+    });
+    let _ = translate_play_clientbound(
+        &reg,
+        750,
+        Version::V1_21_4,
+        cb_play::RESPAWN,
+        &build_respawn_26_4_payload(),
+    )
+    .unwrap();
+    reg.with_conn(750, Version::V1_21_4, |c| {
+        assert!(!c.entity_types.contains_key(&999));
+        assert!(c.saddled_entities.is_empty());
+        assert_eq!(c.entity_types.get(&42), Some(&entity_26_4::PLAYER));
+    });
+    let act = translate_play_clientbound(
+        &reg,
+        750,
+        Version::V1_21_4,
+        cb_play::SET_ENTITY_DATA,
+        &md_payload,
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload, .. } = act else {
+        panic!("expected Rewrite");
+    };
+    let (_, post_respawn) = decode_simple_entity_data(&payload);
+    assert!(post_respawn.contains(&(17, 0, DecodedMetaVal::Byte(0x7F))));
+}
+
+fn write_test_indirect_section(w: &mut BufWriter, bpe: u8, palette: &[i32], count: usize) {
+    w.write_u8(bpe);
+    w.write_varint(palette.len() as i32);
+    for &p in palette {
+        w.write_varint(p);
+    }
+    let per_long = 64 / usize::from(bpe);
+    let mask = (1u64 << bpe) - 1;
+    let long_count = count.div_ceil(per_long);
+    for l in 0..long_count {
+        let mut word = 0u64;
+        for j in 0..per_long {
+            let idx = l * per_long + j;
+            if idx >= count {
+                break;
+            }
+            let pidx = (idx % palette.len()) as u64;
+            word |= (pidx & mask) << (j * usize::from(bpe));
+        }
+        w.write_i64(word as i64);
+    }
+}
+
+fn build_realistic_26_4_chunk() -> Vec<u8> {
+    let mut sec = BufWriter::new();
+    let newest_state = i32::from(BLOCK_STATE_COUNTS[9]) - 1;
+
+    for s in 0..24 {
+        if s < 8 {
+            // Single air section
+            sec.write_i16(0);
+            sec.write_i16(0);
+            sec.write_u8(0);
+            sec.write_varint(0);
+            sec.write_u8(0);
+            sec.write_varint(1);
+        } else if s < 12 {
+            // Indirect terrain section (no collisions) + 4-biome section
+            sec.write_i16(2048);
+            sec.write_i16(0);
+            write_test_indirect_section(&mut sec, 4, &[0, 1, 9, 10, 14], 4096);
+            write_test_indirect_section(&mut sec, 2, &[1, 2, 3, 5], 4096);
+        } else if s == 12 {
+            // Indirect section with a bed and high-version state that collides onto 0
+            sec.write_i16(4096);
+            sec.write_i16(0);
+            write_test_indirect_section(&mut sec, 4, &[0, BED_STATE_MIN_26_4, newest_state], 4096);
+            write_test_indirect_section(&mut sec, 1, &[0, 4], 4096);
+        } else if s == 13 {
+            // Direct 16-bit section with 300 distinct states (tests hash-table & direct path)
+            sec.write_i16(4096);
+            sec.write_i16(0);
+            sec.write_u8(16);
+            for l in 0..1024usize {
+                let mut word = 0u64;
+                for j in 0..4usize {
+                    let st = ((l * 4 + j) % 300) as u64;
+                    word |= st << (j * 16);
+                }
+                sec.write_i64(word as i64);
+            }
+            sec.write_u8(0);
+            sec.write_varint(2);
+        } else {
+            // Single stone section
+            sec.write_i16(4096);
+            sec.write_i16(0);
+            sec.write_u8(0);
+            sec.write_varint(1);
+            sec.write_u8(0);
+            sec.write_varint(0);
+        }
+    }
+
+    let mut cw = BufWriter::new();
+    cw.write_i32(4);
+    cw.write_i32(-7);
+    cw.write_varint(2);
+    for hm_ty in [1, 4] {
+        cw.write_varint(hm_ty);
+        cw.write_varint(37);
+        for i in 0..37 {
+            cw.write_i64(i);
+        }
+    }
+    cw.write_byte_array(sec.as_slice());
+
+    // 2 Block Entities: decorated_pot(41) and sign(7)
+    cw.write_varint(2);
+    cw.write_u8(0x23);
+    cw.write_i16(64);
+    cw.write_varint(41);
+    let mut sherds = NbtTag::empty_compound();
+    sherds.insert("back", NbtTag::String("minecraft:brick".to_owned()));
+    let mut pot = NbtTag::empty_compound();
+    pot.insert("sherds", sherds);
+    write_nameless(&mut cw, Some(&pot));
+
+    cw.write_u8(0x45);
+    cw.write_i16(70);
+    cw.write_varint(7);
+    let mut sign_name = NbtTag::empty_compound();
+    sign_name.insert("text", NbtTag::String("Spawn".to_owned()));
+    let mut sign = NbtTag::empty_compound();
+    sign.insert("CustomName", sign_name);
+    write_nameless(&mut cw, Some(&sign));
+
+    // Light data (4 trimmed LE bitsets + 2 sky arrays + 2 block arrays)
+    for _ in 0..4 {
+        cw.write_byte_array(&[0xFE, 0x01]);
+    }
+    for _ in 0..2 {
+        cw.write_varint(2);
+        for fill in [0xFFu8, 0x55u8] {
+            cw.write_byte_array(&[fill; 2048]);
+        }
+    }
+
+    cw.into_vec()
+}
+
+fn verify_target_paletted_container(
+    sr: &mut BufReader<'_>,
+    min_bpe: u8,
+    max_local: u8,
+    global_bits: u8,
+    with_len: bool,
+    count: usize,
+) {
+    let bpe = sr.read_u8().unwrap();
+    if bpe == 0 {
+        let _val = sr.read_varint().unwrap();
+        if with_len {
+            assert_eq!(sr.read_varint().unwrap(), 0);
+        }
+        return;
+    }
+    if bpe <= max_local {
+        assert!(bpe >= min_bpe);
+        let plen = sr.read_varint_len("verify_plen").unwrap();
+        for _ in 0..plen {
+            let _ = sr.read_varint().unwrap();
+        }
+        let per_long = 64 / usize::from(bpe);
+        let expected_longs = count.div_ceil(per_long);
+        if with_len {
+            assert_eq!(sr.read_varint().unwrap(), expected_longs as i32);
+        }
+        for _ in 0..expected_longs {
+            let _ = sr.read_i64().unwrap();
+        }
+    } else {
+        assert_eq!(bpe, global_bits);
+        let per_long = 64 / usize::from(bpe);
+        let expected_longs = count.div_ceil(per_long);
+        if with_len {
+            assert_eq!(sr.read_varint().unwrap(), expected_longs as i32);
+        }
+        for _ in 0..expected_longs {
+            let _ = sr.read_i64().unwrap();
+        }
+    }
+}
+
+#[test]
+fn realistic_24_section_chunk_all_versions_and_throughput() {
+    let payload = build_realistic_26_4_chunk();
+    let reg = ConnRegistry::new();
+
+    for v in Version::ALL {
+        let cid = 800 + v.index() as u64;
+        reg.with_conn(cid, v, |c| {
+            c.current_dim_min_y = -64;
+            c.current_dim_sections = 24;
+            c.biomes_sent = 68;
+        });
+        let act =
+            translate_play_clientbound(&reg, cid, v, cb_play::LEVEL_CHUNK_WITH_LIGHT, &payload)
+                .unwrap();
+        let PacketAction::Rewrite {
+            payload: out,
+            extras,
+            ..
+        } = act
+        else {
+            panic!("expected Rewrite for {v:?}");
+        };
+        assert!(extras.is_empty());
+
+        let mut r = BufReader::new(&out);
+        assert_eq!(r.read_i32().unwrap(), 4);
+        assert_eq!(r.read_i32().unwrap(), -7);
+
+        if v <= Version::V1_21_4 {
+            let hm = read_nameless(&mut r).unwrap().unwrap();
+            assert!(hm.get("WORLD_SURFACE").is_some());
+            assert!(hm.get("MOTION_BLOCKING").is_some());
+        } else {
+            assert_eq!(r.read_varint().unwrap(), 2);
+            for _ in 0..2 {
+                let _ = r.read_varint().unwrap();
+                let llen = r.read_varint_len("hm_longs").unwrap();
+                assert_eq!(llen, 37);
+                for _ in 0..llen {
+                    let _ = r.read_i64().unwrap();
+                }
+            }
+        }
+
+        let sec_bytes = r.read_byte_array().unwrap();
+        let mut sr = BufReader::new(&sec_bytes);
+        let target_block_gb = ceil_log2(usize::from(BLOCK_STATE_COUNTS[v.index()]));
+        let with_len = v <= Version::V1_21_4;
+        for _ in 0..24 {
+            let _non_air = sr.read_i16().unwrap();
+            if v >= Version::V26_1 {
+                let _fluid = sr.read_i16().unwrap();
+            }
+            verify_target_paletted_container(&mut sr, 4, 8, target_block_gb, with_len, 4096);
+            verify_target_paletted_container(&mut sr, 1, 3, 7, with_len, 64);
+        }
+        assert_eq!(sr.remaining(), 0);
+
+        let be_count = r.read_varint_len("out_be_count").unwrap();
+        let expected_beds = if v <= Version::V26_1 { 1365 } else { 0 };
+        assert_eq!(be_count, 2 + expected_beds);
+        for _ in 0..be_count {
+            let _ = r.read_u8().unwrap();
+            let _ = r.read_i16().unwrap();
+            let _ = r.read_varint().unwrap();
+            let _ = read_nameless(&mut r).unwrap();
+        }
+
+        for _ in 0..4 {
+            if v <= Version::V26_2 {
+                assert_eq!(r.read_varint().unwrap(), 1);
+                assert_eq!(r.read_i64().unwrap(), 0x01FE);
+            } else {
+                assert_eq!(r.read_byte_array().unwrap(), vec![0xFE, 0x01]);
+            }
+        }
+        for _ in 0..2 {
+            assert_eq!(r.read_varint().unwrap(), 2);
+            assert_eq!(r.read_byte_array().unwrap().len(), 2048);
+            assert_eq!(r.read_byte_array().unwrap().len(), 2048);
+        }
+        assert_eq!(r.remaining(), 0);
+    }
+
+    // Stress-test 100 chunks for 1.21.4 (worst-case rewrite version)
+    for _ in 0..100 {
+        assert!(matches!(
+            translate_play_clientbound(
+                &reg,
+                800,
+                Version::V1_21_4,
+                cb_play::LEVEL_CHUNK_WITH_LIGHT,
+                &payload,
+            )
+            .unwrap(),
+            PacketAction::Rewrite { .. }
+        ));
+    }
+}
+
+#[test]
+fn registry_fast_path_and_downgrade_fixes() {
+    let reg = ConnRegistry::new();
+
+    // 1) Unmutated registries (test_instance, damage_type) pass zero-copy when IDs match
+    for reg_name in ["minecraft:test_instance", "minecraft:damage_type"] {
+        let mut rw = BufWriter::new();
+        rw.write_string(reg_name);
+        rw.write_varint(1);
+        rw.write_string("minecraft:dummy");
+        rw.write_bool(true);
+        let mut body = NbtTag::empty_compound();
+        body.insert("foo", NbtTag::Int(1));
+        write_nameless(&mut rw, Some(&body));
+        assert!(matches!(
+            translate_preplay_clientbound(
+                &reg,
+                850,
+                Version::V1_21_5,
+                PrePlayState::Config,
+                cb_config::REGISTRY_DATA,
+                rw.as_slice(),
+            )
+            .unwrap(),
+            PacketAction::Pass
+        ));
+    }
+    // test_instance is still cancelled on 1.21.4
+    let mut tiw = BufWriter::new();
+    tiw.write_string("minecraft:test_instance");
+    tiw.write_varint(0);
+    assert!(matches!(
+        translate_preplay_clientbound(
+            &reg,
+            850,
+            Version::V1_21_4,
+            PrePlayState::Config,
+            cb_config::REGISTRY_DATA,
+            tiw.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Cancel { .. }
+    ));
+
+    // 2) wolf_variant & pig_variant strip baby_assets / baby_asset_id for <= 1.21.11
+    let mut wv = NbtTag::empty_compound();
+    let mut assets = NbtTag::empty_compound();
+    assets.insert("wild", NbtTag::String("w".to_owned()));
+    assets.insert("tame", NbtTag::String("t".to_owned()));
+    assets.insert("angry", NbtTag::String("a".to_owned()));
+    wv.insert("assets", assets);
+    wv.insert("baby_assets", NbtTag::empty_compound());
+    let mut wvw = BufWriter::new();
+    wvw.write_string("minecraft:wolf_variant");
+    wvw.write_varint(1);
+    wvw.write_string("minecraft:pale");
+    wvw.write_bool(true);
+    write_nameless(&mut wvw, Some(&wv));
+    let act = translate_preplay_clientbound(
+        &reg,
+        850,
+        Version::V1_21_11,
+        PrePlayState::Config,
+        cb_config::REGISTRY_DATA,
+        wvw.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload: wvp, .. } = act else {
+        panic!("expected Rewrite");
+    };
+    let mut r = BufReader::new(&wvp);
+    let _ = r.read_string().unwrap();
+    let _ = r.read_varint().unwrap();
+    let _ = r.read_string().unwrap();
+    assert!(r.read_bool().unwrap());
+    let wv_out = read_nameless(&mut r).unwrap().unwrap();
+    assert!(wv_out.get("baby_assets").is_none());
+
+    // 3) wolf_sound_variant inline fallback for unknown sound
+    let mut adult = NbtTag::empty_compound();
+    adult.insert(
+        "hurt_sound",
+        NbtTag::String("minecraft:entity.custom.nonexistent_26_4".to_owned()),
+    );
+    let mut wsv = NbtTag::empty_compound();
+    wsv.insert("adult_sounds", adult);
+    wsv.insert("baby_sounds", NbtTag::empty_compound());
+    let mut wsvw = BufWriter::new();
+    wsvw.write_string("minecraft:wolf_sound_variant");
+    wsvw.write_varint(1);
+    wsvw.write_string("minecraft:classic");
+    wsvw.write_bool(true);
+    write_nameless(&mut wsvw, Some(&wsv));
+    let act = translate_preplay_clientbound(
+        &reg,
+        850,
+        Version::V1_21_9,
+        PrePlayState::Config,
+        cb_config::REGISTRY_DATA,
+        wsvw.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload: wsvp, .. } = act else {
+        panic!("expected Rewrite");
+    };
+    let mut r = BufReader::new(&wsvp);
+    let _ = r.read_string().unwrap();
+    let _ = r.read_varint().unwrap();
+    let _ = r.read_string().unwrap();
+    assert!(r.read_bool().unwrap());
+    let wsv_out = read_nameless(&mut r).unwrap().unwrap();
+    assert!(wsv_out.get("baby_sounds").is_none());
+    let hs = wsv_out.get("hurt_sound").unwrap();
+    assert_eq!(hs.get_str("sound_id"), Some("minecraft:intentionally_empty"));
+
+    // 4) Enchantment random_chance + entity_properties downgrade
+    let mut chance_prov = NbtTag::empty_compound();
+    chance_prov.insert("type", NbtTag::String("minecraft:from_int".to_owned()));
+    chance_prov.insert("input", NbtTag::Int(1));
+    let mut rc = NbtTag::empty_compound();
+    rc.insert("type", NbtTag::String("minecraft:random_chance".to_owned()));
+    rc.insert("chance", chance_prov);
+
+    let mut pred = NbtTag::empty_compound();
+    pred.insert(
+        "minecraft:entity_type",
+        NbtTag::String("minecraft:zombie".to_owned()),
+    );
+    pred.insert("minecraft:flags", NbtTag::empty_compound());
+    let mut ep = NbtTag::empty_compound();
+    ep.insert(
+        "type",
+        NbtTag::String("minecraft:entity_properties".to_owned()),
+    );
+    ep.insert("predicate", pred);
+
+    let mut all_of = NbtTag::empty_compound();
+    all_of.insert("type", NbtTag::String("minecraft:all_of".to_owned()));
+    all_of.insert("terms", NbtTag::List(10, vec![rc, ep]));
+
+    let mut post_attack = NbtTag::empty_compound();
+    post_attack.insert("requirements", all_of);
+    let mut effects = NbtTag::empty_compound();
+    effects.insert("minecraft:post_attack", post_attack);
+    let mut ench = NbtTag::empty_compound();
+    ench.insert("effects", effects);
+
+    let mut ew = BufWriter::new();
+    ew.write_string("minecraft:enchantment");
+    ew.write_varint(1);
+    ew.write_string("minecraft:thorns");
+    ew.write_bool(true);
+    write_nameless(&mut ew, Some(&ench));
+    let act = translate_preplay_clientbound(
+        &reg,
+        850,
+        Version::V26_1,
+        PrePlayState::Config,
+        cb_config::REGISTRY_DATA,
+        ew.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite {
+        payload: ep_out, ..
+    } = act
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut er = BufReader::new(&ep_out);
+    let _ = er.read_string().unwrap();
+    let _ = er.read_varint().unwrap();
+    let _ = er.read_string().unwrap();
+    assert!(er.read_bool().unwrap());
+    let ench_out = read_nameless(&mut er).unwrap().unwrap();
+    let req_out = ench_out
+        .get("effects")
+        .unwrap()
+        .get("minecraft:post_attack")
+        .unwrap()
+        .get("requirements")
+        .unwrap();
+    assert_eq!(req_out.get_str("condition"), Some("minecraft:all_of"));
+    let NbtTag::List(_, terms) = req_out.get("terms").unwrap() else {
+        panic!("expected terms list");
+    };
+    assert_eq!(terms[0].get_str("condition"), Some("minecraft:random_chance"));
+    assert_eq!(terms[0].get_i32("chance"), Some(1));
+    let pred_out = terms[1].get("predicate").unwrap();
+    assert_eq!(pred_out.get_str("type"), Some("minecraft:zombie"));
+    assert!(pred_out.get("flags").is_some());
+    assert!(pred_out.get("minecraft:entity_type").is_none());
+}
+
+#[test]
+fn misc_protocol_bug_fixes() {
+    let reg = ConnRegistry::new();
+
+    // 1) POT_DECORATIONS empty slots fall back to brick (1166 in 26.4), not oak_fence_gate (955)
+    let mut pot_item = BufWriter::new();
+    pot_item.write_varint(1); // count
+    pot_item.write_varint(1); // item_id
+    pot_item.write_varint(1); // 1 added component
+    pot_item.write_varint(0); // 0 removed
+    pot_item.write_varint(comp_26_4::POT_DECORATIONS);
+    for _ in 0..4 {
+        pot_item.write_bool(false);
+    }
+    let mut r = BufReader::new(pot_item.as_slice());
+    let mut out = BufWriter::new();
+    items::translate_slot_n2o(&mut r, &mut out, Version::V26_1).unwrap();
+    let mut or = BufReader::new(out.as_slice());
+    let _count = or.read_varint().unwrap();
+    let _item = or.read_varint().unwrap();
+    assert_eq!(or.read_varint().unwrap(), 1); // add len
+    let _rem = or.read_varint().unwrap();
+    let _mapped_pot_cid = or.read_varint().unwrap();
+    assert_eq!(or.read_varint().unwrap(), 4);
+    let expected_brick = mappings::remap_item_n2o(1166, Version::V26_1);
+    for _ in 0..4 {
+        assert_eq!(or.read_varint().unwrap(), expected_brick);
+    }
+    assert_eq!(or.remaining(), 0);
+
+    // 2) CAN_PLACE_ON pre-filters unmapped exact matchers for >= 1.21.5 (no fake custom_data)
+    let mut cp_item = BufWriter::new();
+    cp_item.write_varint(1);
+    cp_item.write_varint(1);
+    cp_item.write_varint(1);
+    cp_item.write_varint(0);
+    cp_item.write_varint(comp_26_4::CAN_PLACE_ON);
+    cp_item.write_varint(1); // 1 predicate
+    cp_item.write_bool(false); // no blocks
+    cp_item.write_bool(false); // no props
+    cp_item.write_bool(false); // no nbt
+    cp_item.write_varint(2); // 2 exact matchers: 1 unmapped (USE_EFFECTS) + 1 valid (CUSTOM_NAME)
+    cp_item.write_varint(comp_26_4::USE_EFFECTS);
+    cp_item.write_bool(false);
+    cp_item.write_bool(false);
+    cp_item.write_f32(1.0);
+    cp_item.write_varint(comp_26_4::CUSTOM_NAME);
+    write_nameless(&mut cp_item, Some(&NbtTag::String("Test".to_owned())));
+    cp_item.write_varint(0); // 0 partial
+    let mut r = BufReader::new(cp_item.as_slice());
+    let mut out = BufWriter::new();
+    items::translate_slot_n2o(&mut r, &mut out, Version::V1_21_5).unwrap();
+    let mut or = BufReader::new(out.as_slice());
+    let _ = or.read_varint().unwrap();
+    let _ = or.read_varint().unwrap();
+    assert_eq!(or.read_varint().unwrap(), 1);
+    assert_eq!(or.read_varint().unwrap(), 0);
+    let _cid = or.read_varint().unwrap();
+    assert_eq!(or.read_varint().unwrap(), 1); // 1 predicate
+    assert!(!or.read_bool().unwrap());
+    assert!(!or.read_bool().unwrap());
+    assert!(!or.read_bool().unwrap());
+    assert_eq!(or.read_varint().unwrap(), 1); // pre-filtered from 2 -> 1!
+    assert_eq!(
+        or.read_varint().unwrap(),
+        mappings::remap_data_component_n2o(comp_26_4::CUSTOM_NAME, Version::V1_21_5)
+    );
+    let _ = read_nameless(&mut or).unwrap();
+    assert_eq!(or.read_varint().unwrap(), 0);
+    assert_eq!(or.remaining(), 0);
+
+    // 3) COMMANDS suggestion type 3: post_effects on 26.3, ask_server on <= 26.2
+    let mut cmd_w = BufWriter::new();
+    cmd_w.write_varint(1); // 1 node
+    cmd_w.write_u8(0x10 | 0x02); // argument node + has_suggestions
+    cmd_w.write_varint(0); // children
+    cmd_w.write_string("effect");
+    cmd_w.write_varint(arg_26_4::BOOL);
+    cmd_w.write_varint(3); // sugg_id = 3 (post_effects)
+    cmd_w.write_varint(0); // root
+    for (v, expected) in [
+        (Version::V26_3, "minecraft:post_effects"),
+        (Version::V26_2, "minecraft:ask_server"),
+        (Version::V1_21_4, "minecraft:ask_server"),
+    ] {
+        let PacketAction::Rewrite { payload, .. } =
+            translate_play_clientbound(&reg, 900, v, cb_play::COMMANDS, cmd_w.as_slice()).unwrap()
+        else {
+            panic!("expected Rewrite for {v:?}");
+        };
+        let mut r = BufReader::new(&payload);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        let _ = r.read_u8().unwrap();
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.read_string().unwrap(), "effect");
+        let _ = r.read_varint().unwrap();
+        assert_eq!(r.read_string().unwrap(), expected);
+        assert_eq!(r.read_varint().unwrap(), 0);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    // 4) ABSTRACT_MINECART & TURTLE 1.21.4 metadata fixes
+    reg.with_conn(901, Version::V1_21_4, |c| {
+        c.entity_types.insert(60, entity_26_4::COMMAND_BLOCK_MINECART);
+        c.entity_types.insert(61, entity_26_4::TURTLE);
+    });
+    // Minecart with empty block state (0) -> drop idx 11, shift idx 13 -> 14
+    let mut mc0 = BufWriter::new();
+    mc0.write_varint(60);
+    mc0.write_u8(11);
+    mc0.write_varint(15); // OptBlockState
+    mc0.write_varint(0);
+    mc0.write_u8(13);
+    mc0.write_varint(4); // String
+    mc0.write_string("say hi");
+    mc0.write_u8(0xFF);
+    let act = translate_play_clientbound(
+        &reg,
+        901,
+        Version::V1_21_4,
+        cb_play::SET_ENTITY_DATA,
+        mc0.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload, .. } = act else {
+        panic!("expected Rewrite");
+    };
+    let (_, mc0_entries) = decode_simple_entity_data(&payload);
+    assert_eq!(
+        mc0_entries,
+        vec![(14, 4, DecodedMetaVal::String("say hi".to_owned()))]
+    );
+
+    // Minecart with non-zero block state (1) -> idx 11 VarInt, idx 14 command, idx 13 Bool(true)
+    let mut mc1 = BufWriter::new();
+    mc1.write_varint(60);
+    mc1.write_u8(11);
+    mc1.write_varint(15);
+    mc1.write_varint(1);
+    mc1.write_u8(13);
+    mc1.write_varint(4);
+    mc1.write_string("say hi");
+    mc1.write_u8(0xFF);
+    let act = translate_play_clientbound(
+        &reg,
+        901,
+        Version::V1_21_4,
+        cb_play::SET_ENTITY_DATA,
+        mc1.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload, .. } = act else {
+        panic!("expected Rewrite");
+    };
+    let (_, mc1_entries) = decode_simple_entity_data(&payload);
+    assert!(mc1_entries.contains(&(
+        11,
+        1,
+        DecodedMetaVal::VarInt(mappings::remap_block_state(1, Version::V1_21_4))
+    )));
+    assert!(mc1_entries.contains(&(14, 4, DecodedMetaVal::String("say hi".to_owned()))));
+    assert!(mc1_entries.contains(&(13, 8, DecodedMetaVal::Bool(true))));
+
+    // Turtle 1.21.4: idx 17 -> 18 and idx 20 -> 21 (NOT 24!)
+    let mut tw = BufWriter::new();
+    tw.write_varint(61);
+    tw.write_u8(17);
+    tw.write_varint(8);
+    tw.write_bool(true);
+    tw.write_u8(20);
+    tw.write_varint(8);
+    tw.write_bool(false);
+    tw.write_u8(0xFF);
+    let act = translate_play_clientbound(
+        &reg,
+        901,
+        Version::V1_21_4,
+        cb_play::SET_ENTITY_DATA,
+        tw.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload, .. } = act else {
+        panic!("expected Rewrite");
+    };
+    let (_, turtle_entries) = decode_simple_entity_data(&payload);
+    assert_eq!(
+        turtle_entries,
+        vec![
+            (18, 8, DecodedMetaVal::Bool(true)),
+            (21, 8, DecodedMetaVal::Bool(false)),
+        ]
+    );
 }
