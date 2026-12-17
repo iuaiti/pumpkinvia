@@ -1161,17 +1161,15 @@ fn mutate_loot_condition(cond: &mut NbtTag, target: Version) {
                             return;
                         }
                     }
-                    "time_check" => {
-                        if !convert_field(cond, "value", "value", to_int_range) {
-                            replace_with_always_true(cond);
-                            return;
-                        }
+                    "time_check" if !convert_field(cond, "value", "value", to_int_range) => {
+                        replace_with_always_true(cond);
+                        return;
                     }
-                    "random_chance" => {
-                        if !convert_field(cond, "chance", "chance", to_number_provider) {
-                            replace_with_always_true(cond);
-                            return;
-                        }
+                    "random_chance"
+                        if !convert_field(cond, "chance", "chance", to_number_provider) =>
+                    {
+                        replace_with_always_true(cond);
+                        return;
                     }
                     _ => {}
                 }

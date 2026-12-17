@@ -93,7 +93,10 @@ fn translate_block_section_26_4(
             for ly in 0..16 {
                 for lz in 0..16 {
                     for lx in 0..16 {
-                        beds.push((((lx & 0xF) << 4 | (lz & 0xF)) as u8, (ctx.base_y + ly) as i16));
+                        beds.push((
+                            ((lx & 0xF) << 4 | (lz & 0xF)) as u8,
+                            (ctx.base_y + ly) as i16,
+                        ));
                     }
                 }
             }
@@ -133,8 +136,8 @@ fn translate_block_section_26_4(
         let mask_in = (1u64 << b_in) - 1;
         if ctx.collect_beds && orig_pal[..eff_plen].iter().any(|&st| is_bed_26_4(st)) {
             let mut block_i = 0usize;
-            for chunk in raw_longs.chunks_exact(8) {
-                let word = chunk.try_into().map_or(0, u64::from_be_bytes);
+            for &chunk in raw_longs.as_chunks::<8>().0 {
+                let word = u64::from_be_bytes(chunk);
                 for j in 0..per_long_in {
                     if block_i >= 4096 {
                         break;
@@ -196,8 +199,8 @@ fn translate_block_section_26_4(
             let mut out_word = 0u64;
             let mut out_j = 0usize;
             let mut block_i = 0usize;
-            for chunk in raw_longs.chunks_exact(8) {
-                let in_word = chunk.try_into().map_or(0, u64::from_be_bytes);
+            for &chunk in raw_longs.as_chunks::<8>().0 {
+                let in_word = u64::from_be_bytes(chunk);
                 for j in 0..per_long_in {
                     if block_i >= 4096 {
                         break;
@@ -231,8 +234,8 @@ fn translate_block_section_26_4(
     let raw_longs = sr.read_bytes(long_count_in * 8)?;
     let mut vals = [0i32; 4096];
     let mut block_i = 0usize;
-    for chunk in raw_longs.chunks_exact(8) {
-        let word = chunk.try_into().map_or(0, u64::from_be_bytes);
+    for &chunk in raw_longs.as_chunks::<8>().0 {
+        let word = u64::from_be_bytes(chunk);
         for j in 0..per_long_in {
             if block_i >= 4096 {
                 break;

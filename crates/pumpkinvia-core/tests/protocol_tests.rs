@@ -1078,9 +1078,8 @@ fn self_player_login_and_metadata_all_versions() {
             PacketAction::Rewrite { .. }
         ));
 
-        let act =
-            translate_play_clientbound(&reg, cid, v, cb_play::SET_ENTITY_DATA, &md_payload)
-                .unwrap();
+        let act = translate_play_clientbound(&reg, cid, v, cb_play::SET_ENTITY_DATA, &md_payload)
+            .unwrap();
         let PacketAction::Rewrite { payload, .. } = act else {
             panic!("expected Rewrite for {v:?}");
         };
@@ -1104,9 +1103,8 @@ fn self_player_login_and_metadata_all_versions() {
 
     // RESPAWN clears non-player entities while preserving client_entity_id -> PLAYER
     let reg = ConnRegistry::new();
-    let _ =
-        translate_play_clientbound(&reg, 750, Version::V1_21_4, cb_play::LOGIN, &login_payload)
-            .unwrap();
+    let _ = translate_play_clientbound(&reg, 750, Version::V1_21_4, cb_play::LOGIN, &login_payload)
+        .unwrap();
     reg.with_conn(750, Version::V1_21_4, |c| {
         c.entity_types.insert(999, entity_26_4::BEE);
         c.saddled_entities.insert(999);
@@ -1517,7 +1515,10 @@ fn registry_fast_path_and_downgrade_fixes() {
     let wsv_out = read_nameless(&mut r).unwrap().unwrap();
     assert!(wsv_out.get("baby_sounds").is_none());
     let hs = wsv_out.get("hurt_sound").unwrap();
-    assert_eq!(hs.get_str("sound_id"), Some("minecraft:intentionally_empty"));
+    assert_eq!(
+        hs.get_str("sound_id"),
+        Some("minecraft:intentionally_empty")
+    );
 
     // 4) Enchantment random_chance + entity_properties downgrade
     let mut chance_prov = NbtTag::empty_compound();
@@ -1589,7 +1590,10 @@ fn registry_fast_path_and_downgrade_fixes() {
     let NbtTag::List(_, terms) = req_out.get("terms").unwrap() else {
         panic!("expected terms list");
     };
-    assert_eq!(terms[0].get_str("condition"), Some("minecraft:random_chance"));
+    assert_eq!(
+        terms[0].get_str("condition"),
+        Some("minecraft:random_chance")
+    );
     assert_eq!(terms[0].get_i32("chance"), Some(1));
     let pred_out = terms[1].get("predicate").unwrap();
     assert_eq!(pred_out.get_str("type"), Some("minecraft:zombie"));
@@ -1700,7 +1704,8 @@ fn misc_protocol_bug_fixes() {
 
     // 4) ABSTRACT_MINECART & TURTLE 1.21.4 metadata fixes
     reg.with_conn(901, Version::V1_21_4, |c| {
-        c.entity_types.insert(60, entity_26_4::COMMAND_BLOCK_MINECART);
+        c.entity_types
+            .insert(60, entity_26_4::COMMAND_BLOCK_MINECART);
         c.entity_types.insert(61, entity_26_4::TURTLE);
     });
     // Minecart with empty block state (0) -> drop idx 11, shift idx 13 -> 14
