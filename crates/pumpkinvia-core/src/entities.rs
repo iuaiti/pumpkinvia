@@ -34,7 +34,10 @@ enum EntityDataVal {
     Pose(i32),
     RegistryVarInt(i32), // cat/cow/wolf/frog/pig/chicken/sound variants & zombie nautilus
     OptGlobalPos(Option<(String, i64)>),
-    PaintingVariant(i32, Option<(i32, i32, String, Option<NbtTag>, Option<NbtTag>)>),
+    PaintingVariant(
+        i32,
+        Option<(i32, i32, String, Option<NbtTag>, Option<NbtTag>)>,
+    ),
     SnifferState(i32),
     ArmadilloState(i32),
     CopperGolemState(i32),
@@ -287,7 +290,10 @@ fn read_entity_data_value(
         })),
         14 => Ok(EntityDataVal::BlockState(r.read_varint()?)),
         15 => Ok(EntityDataVal::OptBlockState(r.read_varint()?)),
-        16 => Ok(EntityDataVal::Particle(capture_bytes(r, skip_particle_26_4)?)),
+        16 => Ok(EntityDataVal::Particle(capture_bytes(
+            r,
+            skip_particle_26_4,
+        )?)),
         17 => {
             let len = r.read_varint_len("ed_particles")?;
             let mut list = Vec::with_capacity(len);
@@ -315,8 +321,16 @@ fn read_entity_data_value(
                 let w = r.read_i32()?;
                 let h = r.read_i32()?;
                 let asset = r.read_string()?;
-                let title = if r.read_bool()? { read_nameless(r)? } else { None };
-                let author = if r.read_bool()? { read_nameless(r)? } else { None };
+                let title = if r.read_bool()? {
+                    read_nameless(r)?
+                } else {
+                    None
+                };
+                let author = if r.read_bool()? {
+                    read_nameless(r)?
+                } else {
+                    None
+                };
                 Some((w, h, asset, title, author))
             } else {
                 None
@@ -381,10 +395,16 @@ fn write_entity_data_entry(
     w.write_varint(target_type_id);
     match val {
         EntityDataVal::Byte(b) => w.write_i8(b),
-        EntityDataVal::VarInt(v) | EntityDataVal::Direction(v) | EntityDataVal::OptVarInt(v)
-        | EntityDataVal::Pose(v) | EntityDataVal::SnifferState(v) | EntityDataVal::ArmadilloState(v)
-        | EntityDataVal::CopperGolemState(v) | EntityDataVal::WeatheringState(v)
-        | EntityDataVal::HumanoidArm(v) | EntityDataVal::DyeColor(v) => w.write_varint(v),
+        EntityDataVal::VarInt(v)
+        | EntityDataVal::Direction(v)
+        | EntityDataVal::OptVarInt(v)
+        | EntityDataVal::Pose(v)
+        | EntityDataVal::SnifferState(v)
+        | EntityDataVal::ArmadilloState(v)
+        | EntityDataVal::CopperGolemState(v)
+        | EntityDataVal::WeatheringState(v)
+        | EntityDataVal::HumanoidArm(v)
+        | EntityDataVal::DyeColor(v) => w.write_varint(v),
         EntityDataVal::VarLong(v) => w.write_varlong(v),
         EntityDataVal::Float(v) => w.write_f32(v),
         EntityDataVal::String(s) => w.write_string(&s),
@@ -652,7 +672,10 @@ pub fn translate_set_entity_motion(
     })
 }
 
-fn read_move_deltas(r: &mut BufReader<'_>, target: Version) -> Result<(bool, [i16; 3], Vec<u8>), CodecError> {
+fn read_move_deltas(
+    r: &mut BufReader<'_>,
+    target: Version,
+) -> Result<(bool, [i16; 3], Vec<u8>), CodecError> {
     let props = r.read_varint()?;
     let on_ground = (props & 1) != 0;
     let steps = (props as u32) >> 1;
@@ -1127,7 +1150,11 @@ pub fn translate_set_entity_data(
             }
         }
         if entity_type == entity_26_4::WOLF || entity_type == entity_26_4::BEE {
-            let anger_idx = if entity_type == entity_26_4::WOLF { 21 } else { 18 };
+            let anger_idx = if entity_type == entity_26_4::WOLF {
+                21
+            } else {
+                18
+            };
             for (idx, tid, val) in &mut entries {
                 if *idx == anger_idx
                     && let EntityDataVal::VarLong(end_tick) = val
@@ -1229,7 +1256,9 @@ pub fn translate_set_entity_data(
                 }
             }
         }
-        if entity_26_4::ABSTRACT_HORSE.contains(&entity_type) && conn.saddled_entities.contains(&entity_id) {
+        if entity_26_4::ABSTRACT_HORSE.contains(&entity_type)
+            && conn.saddled_entities.contains(&entity_id)
+        {
             for (idx, _, val) in &mut entries {
                 if *idx == 17
                     && let EntityDataVal::Byte(flags) = val

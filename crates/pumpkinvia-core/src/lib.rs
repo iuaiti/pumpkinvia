@@ -2,6 +2,7 @@ pub mod chunks;
 pub mod codec;
 pub mod config;
 pub mod entities;
+#[allow(clippy::all)]
 #[rustfmt::skip]
 pub mod generated;
 pub mod items;
@@ -27,11 +28,9 @@ pub fn translate_preplay_clientbound(
 ) -> Result<PacketAction, CodecError> {
     match state {
         PrePlayState::Login => login::translate_clientbound(packet_id, payload, version),
-        PrePlayState::Config => {
-            registry.with_conn(conn_id, version, |conn| {
-                config::translate_clientbound(packet_id, payload, conn)
-            })
-        }
+        PrePlayState::Config => registry.with_conn(conn_id, version, |conn| {
+            config::translate_clientbound(packet_id, payload, conn)
+        }),
     }
 }
 

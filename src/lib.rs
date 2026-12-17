@@ -100,7 +100,11 @@ fn apply_outbound(
 struct PrePlayInboundHandler;
 
 impl EventHandler<JavaConnectionPacketReceivedEvent> for PrePlayInboundHandler {
-    async fn handle(&self, _server: Server, event: EventRef<'_, JavaConnectionPacketReceivedEvent>) {
+    async fn handle(
+        &self,
+        _server: Server,
+        event: EventRef<'_, JavaConnectionPacketReceivedEvent>,
+    ) {
         let Ok(mut ev) = event.get() else {
             return;
         };

@@ -231,7 +231,9 @@ pub fn read_payload(r: &mut BufReader<'_>, tag_id: u8, depth: usize) -> Result<N
             }
             Ok(NbtTag::LongArray(vals))
         }
-        other => Err(CodecError::InvalidFormat(format!("unknown NBT tag {other}"))),
+        other => Err(CodecError::InvalidFormat(format!(
+            "unknown NBT tag {other}"
+        ))),
     }
 }
 
@@ -323,13 +325,7 @@ fn push_json_escaped(out: &mut String, s: &str) {
 fn is_text_bool_key(key: &str) -> bool {
     matches!(
         key,
-        "bold"
-            | "italic"
-            | "underlined"
-            | "strikethrough"
-            | "obfuscated"
-            | "interpret"
-            | "hat"
+        "bold" | "italic" | "underlined" | "strikethrough" | "obfuscated" | "interpret" | "hat"
     )
 }
 

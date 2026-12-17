@@ -30,9 +30,9 @@ fn downgrade_compound_text(tag: &mut NbtTag, target: Version) {
 
     // 1.21.11 -> 1.21.9: atlas "minecraft:items" -> "minecraft:blocks" on object components
     if target <= Version::V1_21_9
-        && tag.get_str("atlas").is_some_and(|a| {
-            a == "minecraft:items" || a == "items"
-        })
+        && tag
+            .get_str("atlas")
+            .is_some_and(|a| a == "minecraft:items" || a == "items")
     {
         tag.insert("atlas", NbtTag::String("minecraft:blocks".to_owned()));
     }
@@ -41,11 +41,13 @@ fn downgrade_compound_text(tag: &mut NbtTag, target: Version) {
     if target <= Version::V1_21_7
         && (tag.get("sprite").is_some()
             || tag.get("player").is_some()
-            || tag.get_str("type").is_some_and(|t| {
-                t == "object" || t == "minecraft:object"
-            }))
+            || tag
+                .get_str("type")
+                .is_some_and(|t| t == "object" || t == "minecraft:object"))
     {
-        let fallback = tag.remove("fallback").unwrap_or_else(|| NbtTag::String(String::new()));
+        let fallback = tag
+            .remove("fallback")
+            .unwrap_or_else(|| NbtTag::String(String::new()));
         *tag = fallback;
         downgrade_text_nbt(tag, target);
         return;

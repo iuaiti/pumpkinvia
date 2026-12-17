@@ -11,7 +11,9 @@ struct RawComponent {
     bytes: Vec<u8>,
 }
 
-fn read_sound_event_26_4(r: &mut BufReader<'_>) -> Result<(i32, Option<(String, Option<f32>)>), CodecError> {
+fn read_sound_event_26_4(
+    r: &mut BufReader<'_>,
+) -> Result<(i32, Option<(String, Option<f32>)>), CodecError> {
     let raw = r.read_varint()?;
     if raw == 0 {
         let name = r.read_string()?;
@@ -1144,7 +1146,11 @@ fn write_component_for_target(
                 let op = r.read_varint()?;
                 let slot = r.read_varint()?;
                 let disp = r.read_varint()?;
-                let disp_tag = if disp == 2 { read_nameless(&mut r)? } else { None };
+                let disp_tag = if disp == 2 {
+                    read_nameless(&mut r)?
+                } else {
+                    None
+                };
                 let mapped_attr = mappings::remap_attribute(attr_id, target);
                 if mapped_attr >= 0 {
                     mods.push((mapped_attr, name, amount, op, slot, disp, disp_tag));
@@ -1421,8 +1427,16 @@ fn write_component_for_target(
                 let n = r.read_string()?;
                 (Some(n), Some(u))
             } else {
-                let n = if r.read_bool()? { Some(r.read_string()?) } else { None };
-                let u = if r.read_bool()? { Some(r.read_uuid()?) } else { None };
+                let n = if r.read_bool()? {
+                    Some(r.read_string()?)
+                } else {
+                    None
+                };
+                let u = if r.read_bool()? {
+                    Some(r.read_uuid()?)
+                } else {
+                    None
+                };
                 (n, u)
             };
             let plen = r.read_varint_len("props")?;
@@ -1430,13 +1444,33 @@ fn write_component_for_target(
             for _ in 0..plen {
                 let pn = r.read_string()?;
                 let pv = r.read_string()?;
-                let ps = if r.read_bool()? { Some(r.read_string()?) } else { None };
+                let ps = if r.read_bool()? {
+                    Some(r.read_string()?)
+                } else {
+                    None
+                };
                 props.push((pn, pv, ps));
             }
-            let body = if r.read_bool()? { Some(r.read_string()?) } else { None };
-            let cape = if r.read_bool()? { Some(r.read_string()?) } else { None };
-            let elytra = if r.read_bool()? { Some(r.read_string()?) } else { None };
-            let model = if r.read_bool()? { Some(r.read_varint()?) } else { None };
+            let body = if r.read_bool()? {
+                Some(r.read_string()?)
+            } else {
+                None
+            };
+            let cape = if r.read_bool()? {
+                Some(r.read_string()?)
+            } else {
+                None
+            };
+            let elytra = if r.read_bool()? {
+                Some(r.read_string()?)
+            } else {
+                None
+            };
+            let model = if r.read_bool()? {
+                Some(r.read_varint()?)
+            } else {
+                None
+            };
 
             if target >= Version::V1_21_9 {
                 w.write_bool(is_static);
@@ -1619,7 +1653,9 @@ fn write_component_for_target(
                 w.write_bool(show_in_tooltip);
             }
         }
-        comp_26_4::DAMAGE_TYPE | comp_26_4::CHICKEN_VARIANT | comp_26_4::ZOMBIE_NAUTILUS_VARIANT => {
+        comp_26_4::DAMAGE_TYPE
+        | comp_26_4::CHICKEN_VARIANT
+        | comp_26_4::ZOMBIE_NAUTILUS_VARIANT => {
             let id = r.read_varint()?;
             if target <= Version::V1_21_11 {
                 w.write_bool(true); // Either<Integer, String>
@@ -1700,7 +1736,10 @@ fn translate_component_patch_n2o(
             }
             continue;
         }
-        added.push(RawComponent { id_26_4: cid, bytes });
+        added.push(RawComponent {
+            id_26_4: cid,
+            bytes,
+        });
     }
 
     let mut removed = Vec::with_capacity(rem_count);
@@ -1988,7 +2027,10 @@ pub fn translate_creative_slot_o2n(
             let bytes = r.read_bytes(blen)?.to_vec();
             if mapped_cid >= 0 {
                 // Upgrade component payload if trivially compatible; keep exact bytes for passthrough codecs
-                added.push((mapped_cid, upgrade_creative_component_bytes(mapped_cid, bytes, from)));
+                added.push((
+                    mapped_cid,
+                    upgrade_creative_component_bytes(mapped_cid, bytes, from),
+                ));
             }
         } else {
             let mut tmp = BufWriter::new();

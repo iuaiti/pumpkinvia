@@ -98,8 +98,7 @@ pub fn translate_update_tags(
         let bare_reg = reg_name.strip_prefix("minecraft:").unwrap_or(&reg_name);
         let tag_count = r.read_varint_len("tag_entries")?;
 
-        let drop_reg =
-            removed_regs.contains(&bare_reg) || removed_tag_regs.contains(&bare_reg);
+        let drop_reg = removed_regs.contains(&bare_reg) || removed_tag_regs.contains(&bare_reg);
 
         let mut tags = Vec::with_capacity(if drop_reg { 0 } else { tag_count });
         for _ in 0..tag_count {
@@ -219,7 +218,9 @@ fn translate_registry_data(
     let target = conn.version;
     let mut r = BufReader::new(payload);
     let registry_id = r.read_string()?;
-    let bare_reg = registry_id.strip_prefix("minecraft:").unwrap_or(&registry_id);
+    let bare_reg = registry_id
+        .strip_prefix("minecraft:")
+        .unwrap_or(&registry_id);
     if REMOVED_REGISTRIES[target.index()].contains(&bare_reg) {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
     }
@@ -357,7 +358,11 @@ fn mutate_particle_nbt(particle: &mut NbtTag, target: Version) {
     let mapped = mappings::remap_name("particles", &ptype, target)
         .unwrap_or_else(|| "minecraft:cloud".to_owned());
     particle.insert("type", NbtTag::String(mapped));
-    if target <= Version::V1_21_4 && (bare == "tinted_leaves" || bare == "orange_poplar_leaves" || bare == "yellow_poplar_leaves") {
+    if target <= Version::V1_21_4
+        && (bare == "tinted_leaves"
+            || bare == "orange_poplar_leaves"
+            || bare == "yellow_poplar_leaves")
+    {
         particle.remove("color");
     }
 }
@@ -369,7 +374,10 @@ fn mutate_sound_holder_nbt(tag: &mut NbtTag, target: Version) {
         }
         NbtTag::Compound(_) => {
             if let Some(sid) = tag.get_str("sound_id").map(str::to_owned) {
-                tag.insert("sound_id", NbtTag::String(mappings::remap_sound_name(&sid, target)));
+                tag.insert(
+                    "sound_id",
+                    NbtTag::String(mappings::remap_sound_name(&sid, target)),
+                );
             }
         }
         _ => {}
@@ -381,13 +389,11 @@ fn parse_color_nbt(tag: &NbtTag) -> Option<i32> {
         NbtTag::Int(v) => Some(*v),
         NbtTag::String(s) => {
             let hex = s.strip_prefix('#').unwrap_or(s);
-            u32::from_str_radix(hex, 16).ok().map(|v| {
-                if hex.len() <= 6 {
-                    v as i32
-                } else {
-                    v as i32
-                }
-            })
+            u32::from_str_radix(hex, 16).ok().map(
+                |v| {
+                    if hex.len() <= 6 { v as i32 } else { v as i32 }
+                },
+            )
         }
         NbtTag::List(_, items) if items.len() >= 3 => {
             let chan = |idx: usize| -> i32 {
@@ -419,6 +425,17 @@ fn get_attr<'a>(attrs: &'a NbtTag, bare_name: &str) -> Option<&'a NbtTag> {
         .get(bare_name)
         .or_else(|| attrs.get(&format!("minecraft:{bare_name}")))
         .and_then(unwrap_attr_value)
+}
+
+fn get_attr_mut<'a>(attrs: &'a mut NbtTag, bare_name: &str) -> Option<&'a mut NbtTag> {
+    let entries = attrs.as_compound_mut()?;
+    if let Some(pos) = entries.iter().position(|(k, _)| k == bare_name) {
+        return entries.get_mut(pos).map(|(_, v)| v);
+    }
+    entries
+        .iter_mut()
+        .find(|(k, _)| k.strip_prefix("minecraft:") == Some(bare_name))
+        .map(|(_, v)| v)
 }
 
 fn mutate_env_particles(attrs: &mut NbtTag, target: Version) {
@@ -468,9 +485,7 @@ fn mutate_registry_nbt(bare_reg: &str, entry_id: &str, root: &mut NbtTag, target
         "timeline" => {
             if let Some(tracks) = root.get_mut("tracks") {
                 strip_env_attributes(tracks, target, target <= Version::V26_2);
-                if let Some(ap) = tracks
-                    .get_mut("visual/ambient_particles")
-                    .or_else(|| tracks.get_mut("minecraft:visual/ambient_particles"))
+                if let Some(ap) = get_attr_mut(tracks, "visual/ambient_particles")
                     && let Some(NbtTag::List(_, kfs)) = ap.get_mut("keyframes")
                 {
                     for kf in kfs {
@@ -500,7 +515,10 @@ fn mutate_registry_nbt(bare_reg: &str, entry_id: &str, root: &mut NbtTag, target
         }
         "trim_pattern" => {
             if target <= Version::V1_21_4 {
-                root.insert("template_item", NbtTag::String("minecraft:stone".to_owned()));
+                root.insert(
+                    "template_item",
+                    NbtTag::String("minecraft:stone".to_owned()),
+                );
             }
             if let Some(desc) = root.get_mut("description")
                 && target <= Version::V1_21_9
@@ -662,18 +680,13 @@ fn mutate_biome(entry_id: &str, root: &mut NbtTag, target: Version) {
     if let Some(attrs) = root.get_mut("attributes") {
         strip_env_attributes(attrs, target, false);
         mutate_env_particles(attrs, target);
-        if let Some(NbtTag::Compound(bg)) = attrs
-            .get_mut("audio/background_music")
-            .or_else(|| attrs.get_mut("minecraft:audio/background_music"))
+        if let Some(NbtTag::Compound(bg)) = get_attr_mut(attrs, "audio/background_music")
             && let Some(def) = bg.iter_mut().find(|(k, _)| k == "default").map(|(_, v)| v)
             && let Some(sound) = def.get_mut("sound")
         {
             mutate_sound_holder_nbt(sound, target);
         }
-        if let Some(amb) = attrs
-            .get_mut("audio/ambient_sounds")
-            .or_else(|| attrs.get_mut("minecraft:audio/ambient_sounds"))
-        {
+        if let Some(amb) = get_attr_mut(attrs, "audio/ambient_sounds") {
             for k in ["loop", "mood", "additions"] {
                 if let Some(sub) = amb.get_mut(k) {
                     if let Some(s) = sub.get_mut("sound") {
@@ -697,14 +710,18 @@ fn mutate_biome(entry_id: &str, root: &mut NbtTag, target: Version) {
         if let Some(s) = effects.get_mut("ambient_sound") {
             mutate_sound_holder_nbt(s, target);
         }
-        if let Some(p) = effects.get_mut("particle").and_then(|pt| pt.get_mut("options")) {
+        if let Some(p) = effects
+            .get_mut("particle")
+            .and_then(|pt| pt.get_mut("options"))
+        {
             mutate_particle_nbt(p, target);
         }
     }
 
     if target <= Version::V1_21_9 {
         let attrs = root.remove("attributes");
-        let is_end = entry_id.ends_with("the_end") || entry_id.ends_with("end_highlands")
+        let is_end = entry_id.ends_with("the_end")
+            || entry_id.ends_with("end_highlands")
             || entry_id.ends_with("end_midlands")
             || entry_id.ends_with("small_end_islands")
             || entry_id.ends_with("end_barrens");
@@ -867,11 +884,18 @@ fn mutate_enchantment_effects_nbt(tag: &mut NbtTag, target: Version) {
                     .unwrap_or("minecraft:frosted_ice")
                     .to_owned();
                 state.insert("Name", NbtTag::String(name));
-                if let Some(props) = bs.get("properties").or_else(|| bs.get("Properties")).cloned() {
+                if let Some(props) = bs
+                    .get("properties")
+                    .or_else(|| bs.get("Properties"))
+                    .cloned()
+                {
                     state.insert("Properties", props);
                 }
                 let mut prov = NbtTag::empty_compound();
-                prov.insert("type", NbtTag::String("minecraft:simple_state_provider".to_owned()));
+                prov.insert(
+                    "type",
+                    NbtTag::String("minecraft:simple_state_provider".to_owned()),
+                );
                 prov.insert("state", state);
                 tag.insert("block_state", prov);
             }
@@ -923,7 +947,10 @@ fn mutate_loot_condition(cond: &mut NbtTag, target: Version) {
                         .filter(|b| !b.starts_with('#'))
                         .map(str::to_owned);
                     if let Some(bname) = single_block {
-                        cond.insert("condition", NbtTag::String("minecraft:block_state_property".to_owned()));
+                        cond.insert(
+                            "condition",
+                            NbtTag::String("minecraft:block_state_property".to_owned()),
+                        );
                         cond.remove("blocks");
                         cond.insert("block", NbtTag::String(bname));
                         cond.rename_key("state", "properties");
@@ -934,7 +961,10 @@ fn mutate_loot_condition(cond: &mut NbtTag, target: Version) {
                         return;
                     }
                 } else if bare == "int_value_check" || bare == "float_value_check" {
-                    cond.insert("condition", NbtTag::String("minecraft:value_check".to_owned()));
+                    cond.insert(
+                        "condition",
+                        NbtTag::String("minecraft:value_check".to_owned()),
+                    );
                     cond.rename_key("test", "range");
                 }
             }
@@ -980,7 +1010,15 @@ fn mutate_dialog_nbt(tag: &mut NbtTag, target: Version) {
     if target > Version::V1_21_9 {
         return;
     }
-    for key in ["title", "external_title", "label", "tooltip", "display", "contents", "description"] {
+    for key in [
+        "title",
+        "external_title",
+        "label",
+        "tooltip",
+        "display",
+        "contents",
+        "description",
+    ] {
         if let Some(sub) = tag.get_mut(key) {
             text::downgrade_text_nbt(sub, target);
         }
@@ -989,7 +1027,13 @@ fn mutate_dialog_nbt(tag: &mut NbtTag, target: Version) {
         for (k, v) in entries.iter_mut() {
             if !matches!(
                 k.as_str(),
-                "title" | "external_title" | "label" | "tooltip" | "display" | "contents" | "description"
+                "title"
+                    | "external_title"
+                    | "label"
+                    | "tooltip"
+                    | "display"
+                    | "contents"
+                    | "description"
             ) {
                 mutate_dialog_nbt(v, target);
             }

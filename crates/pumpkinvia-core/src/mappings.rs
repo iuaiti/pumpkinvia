@@ -4,9 +4,7 @@ use crate::generated::names::{
     ATTRIBUTES_NAME_DIFFS, BLOCKS_NAME_DIFFS, ENTITIES_NAME_DIFFS, ITEMS_NAME_DIFFS,
     PARTICLES_NAME_DIFFS, SOUNDS_NAME_DIFFS,
 };
-use crate::generated::packets::{
-    CB_CONFIG_REMAP, CB_PLAY_REMAP, SB_CONFIG_REMAP, SB_PLAY_REMAP,
-};
+use crate::generated::packets::{CB_CONFIG_REMAP, CB_PLAY_REMAP, SB_CONFIG_REMAP, SB_PLAY_REMAP};
 use crate::state::Version;
 
 #[inline]
@@ -18,7 +16,11 @@ fn lookup_u16_le(table: &[u8], idx: i32) -> Option<i32> {
     let b0 = *table.get(off)?;
     let b1 = *table.get(off + 1)?;
     let v = u16::from_le_bytes([b0, b1]);
-    if v == 0xFFFF { None } else { Some(i32::from(v)) }
+    if v == 0xFFFF {
+        None
+    } else {
+        Some(i32::from(v))
+    }
 }
 
 #[inline]

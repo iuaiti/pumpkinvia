@@ -155,15 +155,8 @@ fn login_finished_and_apply_options() {
         other => panic!("expected Rewrite, got {other:?}"),
     }
 
-    match translate_preplay_clientbound(
-        &reg,
-        2,
-        Version::V26_3,
-        PrePlayState::Login,
-        2,
-        &payload,
-    )
-    .unwrap()
+    match translate_preplay_clientbound(&reg, 2, Version::V26_3, PrePlayState::Login, 2, &payload)
+        .unwrap()
     {
         PacketAction::Rewrite { payload, .. } => {
             let mut r = BufReader::new(&payload);
@@ -374,8 +367,7 @@ fn login_and_respawn_play_across_all_versions() {
     let login_payload = w.into_vec();
 
     for v in Version::ALL {
-        let act =
-            translate_play_clientbound(&reg, 100, v, cb_play::LOGIN, &login_payload).unwrap();
+        let act = translate_play_clientbound(&reg, 100, v, cb_play::LOGIN, &login_payload).unwrap();
         assert!(matches!(act, PacketAction::Rewrite { .. }));
     }
 
@@ -495,8 +487,14 @@ fn chunk_and_explosion_translation_1_21_4_to_26_3() {
     let mut mw = BufWriter::new();
     mw.write_varint(77);
     mw.write_lp_vec3([0.5, 1.0, -0.25]);
-    match translate_play_clientbound(&reg, 200, Version::V26_3, cb_play::ADD_ENTITY_MOTION, mw.as_slice())
-        .unwrap()
+    match translate_play_clientbound(
+        &reg,
+        200,
+        Version::V26_3,
+        cb_play::ADD_ENTITY_MOTION,
+        mw.as_slice(),
+    )
+    .unwrap()
     {
         PacketAction::Rewrite { packet_id, .. } => {
             assert_eq!(
@@ -525,8 +523,14 @@ fn entities_particles_and_items() {
     ew.write_i8(0);
     ew.write_i8(0);
     ew.write_varint(0);
-    match translate_play_clientbound(&reg, 300, Version::V26_2, cb_play::ADD_ENTITY, ew.as_slice())
-        .unwrap()
+    match translate_play_clientbound(
+        &reg,
+        300,
+        Version::V26_2,
+        cb_play::ADD_ENTITY,
+        ew.as_slice(),
+    )
+    .unwrap()
     {
         PacketAction::Rewrite { extras, .. } => {
             assert_eq!(extras.len(), 1);
@@ -551,8 +555,14 @@ fn entities_particles_and_items() {
     few.write_i8(0);
     few.write_i8(0);
     few.write_varint(0);
-    let _ = translate_play_clientbound(&reg, 300, Version::V1_21_4, cb_play::ADD_ENTITY, few.as_slice())
-        .unwrap();
+    let _ = translate_play_clientbound(
+        &reg,
+        300,
+        Version::V1_21_4,
+        cb_play::ADD_ENTITY,
+        few.as_slice(),
+    )
+    .unwrap();
 
     let mut md = BufWriter::new();
     md.write_varint(56);
@@ -646,8 +656,14 @@ fn commands_teams_chat_advancements_recipes_and_time() {
     cw.write_string("100");
     cw.write_varint(0); // root index
 
-    match translate_play_clientbound(&reg, 400, Version::V1_21_4, cb_play::COMMANDS, cw.as_slice())
-        .unwrap()
+    match translate_play_clientbound(
+        &reg,
+        400,
+        Version::V1_21_4,
+        cb_play::COMMANDS,
+        cw.as_slice(),
+    )
+    .unwrap()
     {
         PacketAction::Rewrite { payload, .. } => {
             let mut r = BufReader::new(&payload);
@@ -681,8 +697,14 @@ fn commands_teams_chat_advancements_recipes_and_time() {
     tw.write_varlong(6000);
     tw.write_f32(0.0);
     tw.write_f32(1.0);
-    match translate_play_clientbound(&reg, 400, Version::V1_21_4, cb_play::SET_TIME, tw.as_slice())
-        .unwrap()
+    match translate_play_clientbound(
+        &reg,
+        400,
+        Version::V1_21_4,
+        cb_play::SET_TIME,
+        tw.as_slice(),
+    )
+    .unwrap()
     {
         PacketAction::Rewrite { payload, .. } => {
             let mut r = BufReader::new(&payload);
@@ -748,7 +770,10 @@ fn commands_teams_chat_advancements_recipes_and_time() {
             let mut r = BufReader::new(&payload);
             assert_eq!(r.read_string().unwrap(), "red");
             assert_eq!(r.read_i8().unwrap(), 0);
-            assert_eq!(read_nameless(&mut r).unwrap(), Some(NbtTag::String("Red".into())));
+            assert_eq!(
+                read_nameless(&mut r).unwrap(),
+                Some(NbtTag::String("Red".into()))
+            );
             assert_eq!(r.read_i8().unwrap(), 3);
             assert_eq!(r.read_string().unwrap(), "never");
             assert_eq!(r.read_string().unwrap(), "pushOtherTeams");

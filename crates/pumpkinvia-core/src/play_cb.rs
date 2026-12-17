@@ -38,7 +38,9 @@ pub fn translate_clientbound(
     match packet_id {
         cb_play::ADD_ENTITY => entities::translate_add_entity(mapped_id, payload, conn),
         cb_play::REMOVE_ENTITIES => entities::translate_remove_entities(mapped_id, payload, conn),
-        cb_play::SET_ENTITY_MOTION => entities::translate_set_entity_motion(mapped_id, payload, conn),
+        cb_play::SET_ENTITY_MOTION => {
+            entities::translate_set_entity_motion(mapped_id, payload, conn)
+        }
         cb_play::MOVE_ENTITY_POS => entities::translate_move_entity_pos(mapped_id, payload, target),
         cb_play::MOVE_ENTITY_POS_ROT => {
             entities::translate_move_entity_pos_rot(mapped_id, payload, target)
@@ -69,7 +71,9 @@ pub fn translate_clientbound(
             chunks::translate_section_blocks_update(mapped_id, payload, target)
         }
         cb_play::BLOCK_EVENT => chunks::translate_block_event(mapped_id, payload, target),
-        cb_play::BLOCK_ENTITY_DATA => chunks::translate_block_entity_data(mapped_id, payload, target),
+        cb_play::BLOCK_ENTITY_DATA => {
+            chunks::translate_block_entity_data(mapped_id, payload, target)
+        }
         cb_play::LEVEL_EVENT => chunks::translate_level_event(mapped_id, payload, target),
         cb_play::EXPLODE => chunks::translate_explode(mapped_id, payload, target),
         cb_play::SOUND => chunks::translate_sound(mapped_id, payload, target, false),
@@ -133,7 +137,7 @@ pub fn translate_clientbound(
         cb_play::PLAYER_COMBAT_KILL => translate_combat_kill(mapped_id, payload, target),
         cb_play::TAB_LIST => translate_tab_list(mapped_id, payload, target),
         cb_play::SERVER_DATA => translate_server_data(mapped_id, payload, target),
-        _ => pass_or_id_only(packet_id, mapped_id, payload),
+        _ => Ok(pass_or_id_only(packet_id, mapped_id, payload)),
     }
 }
 
@@ -294,7 +298,11 @@ fn translate_player_rotation(
     conn.last_pitch = final_pitch;
 
     if conn.version >= Version::V1_21_9 {
-        return Ok(pass_or_id_only(cb_play::PLAYER_ROTATION, mapped_id, payload));
+        return Ok(pass_or_id_only(
+            cb_play::PLAYER_ROTATION,
+            mapped_id,
+            payload,
+        ));
     }
 
     let mut w = BufWriter::with_capacity(8);
@@ -373,7 +381,11 @@ fn translate_change_difficulty(
     target: Version,
 ) -> Result<PacketAction, CodecError> {
     if target >= Version::V1_21_6 {
-        return Ok(pass_or_id_only(cb_play::CHANGE_DIFFICULTY, mapped_id, payload));
+        return Ok(pass_or_id_only(
+            cb_play::CHANGE_DIFFICULTY,
+            mapped_id,
+            payload,
+        ));
     }
     let mut r = BufReader::new(payload);
     let diff = r.read_varint()?;
@@ -391,7 +403,11 @@ fn translate_initialize_border(
 ) -> Result<PacketAction, CodecError> {
     let target = conn.version;
     if target >= Version::V1_21_11 {
-        return Ok(pass_or_id_only(cb_play::INITIALIZE_BORDER, mapped_id, payload));
+        return Ok(pass_or_id_only(
+            cb_play::INITIALIZE_BORDER,
+            mapped_id,
+            payload,
+        ));
     }
     let mut r = BufReader::new(payload);
     let scale = if target <= Version::V1_21_7 {
@@ -426,7 +442,11 @@ fn translate_set_border_center(
     conn: &ConnState,
 ) -> Result<PacketAction, CodecError> {
     if conn.version >= Version::V1_21_9 {
-        return Ok(pass_or_id_only(cb_play::SET_BORDER_CENTER, mapped_id, payload));
+        return Ok(pass_or_id_only(
+            cb_play::SET_BORDER_CENTER,
+            mapped_id,
+            payload,
+        ));
     }
     let mut r = BufReader::new(payload);
     let x = r.read_f64()? * conn.current_dim_coord_scale;
@@ -638,7 +658,9 @@ fn translate_command_parser(
             let _context_key_set = r.read_varint()?;
             w.write_varint(mapped_id);
         }
-        arg_26_4::CONTEXT_FLOAT_PROVIDER | arg_26_4::CONTEXT_INT_PROVIDER | arg_26_4::SLOT_SOURCE => {
+        arg_26_4::CONTEXT_FLOAT_PROVIDER
+        | arg_26_4::CONTEXT_INT_PROVIDER
+        | arg_26_4::SLOT_SOURCE => {
             let _context_key_set = r.read_varint()?;
             w.write_varint(mapped_id);
             if mapped_id == 5 {
@@ -696,7 +718,11 @@ fn translate_container_close(
     let mut r = BufReader::new(payload);
     let container_id = r.read_varint()?;
     conn.open_window_types.remove(&container_id);
-    Ok(pass_or_id_only(cb_play::CONTAINER_CLOSE, mapped_id, payload))
+    Ok(pass_or_id_only(
+        cb_play::CONTAINER_CLOSE,
+        mapped_id,
+        payload,
+    ))
 }
 
 fn translate_container_set_data(
@@ -720,7 +746,11 @@ fn translate_container_set_data(
             return Ok(PacketAction::Cancel { extras: Vec::new() });
         }
     }
-    Ok(pass_or_id_only(cb_play::CONTAINER_SET_DATA, mapped_id, payload))
+    Ok(pass_or_id_only(
+        cb_play::CONTAINER_SET_DATA,
+        mapped_id,
+        payload,
+    ))
 }
 
 fn translate_container_set_content(
@@ -1251,7 +1281,11 @@ fn translate_update_advancements(
         }
     }
 
-    let show_advancements = if r.remaining() > 0 { r.read_bool()? } else { true };
+    let show_advancements = if r.remaining() > 0 {
+        r.read_bool()?
+    } else {
+        true
+    };
     if target >= Version::V1_21_5 {
         w.write_bool(show_advancements);
     }
@@ -1408,7 +1442,11 @@ fn translate_set_player_team(
         let vis = r.read_varint()?;
         let coll = r.read_varint()?;
         let has_color = r.read_bool()?;
-        let color = if has_color { Some(r.read_varint()?) } else { None };
+        let color = if has_color {
+            Some(r.read_varint()?)
+        } else {
+            None
+        };
         let options = r.read_i8()?;
 
         if target >= Version::V26_2 {
@@ -1460,11 +1498,19 @@ fn translate_player_info_update(
     target: Version,
 ) -> Result<PacketAction, CodecError> {
     if target > Version::V1_21_9 || payload.is_empty() {
-        return Ok(pass_or_id_only(cb_play::PLAYER_INFO_UPDATE, mapped_id, payload));
+        return Ok(pass_or_id_only(
+            cb_play::PLAYER_INFO_UPDATE,
+            mapped_id,
+            payload,
+        ));
     }
     let actions = payload[0];
     if (actions & 0x20) == 0 {
-        return Ok(pass_or_id_only(cb_play::PLAYER_INFO_UPDATE, mapped_id, payload));
+        return Ok(pass_or_id_only(
+            cb_play::PLAYER_INFO_UPDATE,
+            mapped_id,
+            payload,
+        ));
     }
 
     let mut r = BufReader::new(payload);

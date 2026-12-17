@@ -23,7 +23,11 @@ const fn is_bed_26_4(state_id: i32) -> bool {
 fn unpack_values(longs: &[i64], bits: u8, count: usize) -> Vec<i32> {
     let b = usize::from(bits);
     let per_long = 64 / b;
-    let mask = if b >= 32 { u64::MAX >> (64 - b) } else { (1u64 << b) - 1 };
+    let mask = if b >= 32 {
+        u64::MAX >> (64 - b)
+    } else {
+        (1u64 << b) - 1
+    };
     let mut out = Vec::with_capacity(count);
     for l in longs {
         let word = *l as u64;
@@ -44,7 +48,11 @@ fn unpack_values(longs: &[i64], bits: u8, count: usize) -> Vec<i32> {
 fn pack_values(values: &[i32], bits: u8) -> Vec<i64> {
     let b = usize::from(bits);
     let per_long = 64 / b;
-    let mask = if b >= 32 { u64::MAX >> (64 - b) } else { (1u64 << b) - 1 };
+    let mask = if b >= 32 {
+        u64::MAX >> (64 - b)
+    } else {
+        (1u64 << b) - 1
+    };
     let long_count = values.len().div_ceil(per_long);
     let mut out = Vec::with_capacity(long_count);
     for chunk in values.chunks(per_long) {
@@ -272,7 +280,10 @@ pub fn translate_level_chunk_with_light(
                     for ly in 0..16 {
                         for lz in 0..16 {
                             for lx in 0..16 {
-                                bed_positions.push((((lx & 0xF) << 4 | (lz & 0xF)) as u8, (base_y + ly) as i16));
+                                bed_positions.push((
+                                    ((lx & 0xF) << 4 | (lz & 0xF)) as u8,
+                                    (base_y + ly) as i16,
+                                ));
                             }
                         }
                     }
@@ -308,7 +319,9 @@ pub fn translate_level_chunk_with_light(
             read_paletted_container_26_4(&mut sr, 4096, 8, biome_global_bits)?;
         let out_biomes = match biomes {
             DecodedPalette::Single(b) => DecodedPalette::Single(b),
-            DecodedPalette::Indexed(vals_16) => DecodedPalette::Indexed(shrink_biomes_26_4(&vals_16)),
+            DecodedPalette::Indexed(vals_16) => {
+                DecodedPalette::Indexed(shrink_biomes_26_4(&vals_16))
+            }
         };
         write_paletted_container_for_target(
             &mut sw,
@@ -386,12 +399,20 @@ pub fn translate_chunks_biomes(
             if br.remaining() == 0 {
                 break;
             }
-            let (_bpe, biomes, _) = read_paletted_container_26_4(&mut br, 4096, 8, biome_global_bits)?;
+            let (_bpe, biomes, _) =
+                read_paletted_container_26_4(&mut br, 4096, 8, biome_global_bits)?;
             let shrunk = match biomes {
                 DecodedPalette::Single(b) => DecodedPalette::Single(b),
                 DecodedPalette::Indexed(vals) => DecodedPalette::Indexed(shrink_biomes_26_4(&vals)),
             };
-            write_paletted_container_for_target(&mut bw, &shrunk, 1, 3, biome_global_bits, with_len);
+            write_paletted_container_for_target(
+                &mut bw,
+                &shrunk,
+                1,
+                3,
+                biome_global_bits,
+                with_len,
+            );
         }
         w.write_i64(key);
         w.write_byte_array(bw.as_slice());
@@ -464,9 +485,10 @@ fn rewrite_block_entity_nbt(be_type_26_4: i32, tag: &mut NbtTag, target: Version
         let mut out = Vec::with_capacity(4);
         for side in ["back", "left", "right", "front"] {
             let val = match sherds.get(side) {
-                Some(NbtTag::Compound(_)) => {
-                    sherds.get(side).and_then(|c| c.get_str("id")).unwrap_or("minecraft:brick")
-                }
+                Some(NbtTag::Compound(_)) => sherds
+                    .get(side)
+                    .and_then(|c| c.get_str("id"))
+                    .unwrap_or("minecraft:brick"),
                 Some(NbtTag::String(s)) => s.as_str(),
                 _ => "minecraft:brick",
             };

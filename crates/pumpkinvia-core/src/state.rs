@@ -156,7 +156,10 @@ impl ConnState {
     }
 
     pub fn set_dimension_by_id(&mut self, dim_id: i32) {
-        if let Some(info) = usize::try_from(dim_id).ok().and_then(|i| self.dimensions.get(i)) {
+        if let Some(info) = usize::try_from(dim_id)
+            .ok()
+            .and_then(|i| self.dimensions.get(i))
+        {
             self.current_dim_min_y = info.min_y;
             self.current_dim_sections = info.section_count();
             self.current_dim_coord_scale = info.coord_scale;
