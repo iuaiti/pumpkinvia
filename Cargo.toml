@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [".", "crates/pumpkinvia-core"]
+
+[package]
+name = "pumpkinvia"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "In-process Minecraft Java Edition multiversion (1.21.4 - 26.3) plugin for Pumpkin 26.4"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pumpkin-plugin-api = "0.3.0+26.4-26.70"
+pumpkinvia-core = { path = "crates/pumpkinvia-core" }
+tracing = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"

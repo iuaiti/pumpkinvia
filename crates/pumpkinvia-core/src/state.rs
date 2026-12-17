@@ -1,0 +1,212 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Version {
+    V1_21_4 = 0,
+    V1_21_5 = 1,
+    V1_21_6 = 2,
+    V1_21_7 = 3,
+    V1_21_9 = 4,
+    V1_21_11 = 5,
+    V26_1 = 6,
+    V26_2 = 7,
+    V26_3 = 8,
+}
+
+impl Version {
+    pub const ALL: [Self; 9] = [
+        Self::V1_21_4,
+        Self::V1_21_5,
+        Self::V1_21_6,
+        Self::V1_21_7,
+        Self::V1_21_9,
+        Self::V1_21_11,
+        Self::V26_1,
+        Self::V26_2,
+        Self::V26_3,
+    ];
+
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[must_use]
+    pub const fn protocol(self) -> i32 {
+        match self {
+            Self::V1_21_4 => 769,
+            Self::V1_21_5 => 770,
+            Self::V1_21_6 => 771,
+            Self::V1_21_7 => 772,
+            Self::V1_21_9 => 773,
+            Self::V1_21_11 => 774,
+            Self::V26_1 => 775,
+            Self::V26_2 => 776,
+            Self::V26_3 => 777,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_protocol(protocol: i32) -> Option<Self> {
+        match protocol {
+            769 => Some(Self::V1_21_4),
+            770 => Some(Self::V1_21_5),
+            771 => Some(Self::V1_21_6),
+            772 => Some(Self::V1_21_7),
+            773 => Some(Self::V1_21_9),
+            774 => Some(Self::V1_21_11),
+            775 => Some(Self::V26_1),
+            776 => Some(Self::V26_2),
+            777 => Some(Self::V26_3),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrePlayState {
+    Login,
+    Config,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraPacket {
+    pub packet_id: i32,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PacketAction {
+    Pass,
+    Rewrite {
+        packet_id: i32,
+        payload: Vec<u8>,
+        extras: Vec<ExtraPacket>,
+    },
+    Cancel {
+        extras: Vec<ExtraPacket>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DimensionInfo {
+    pub name: String,
+    pub min_y: i32,
+    pub height: i32,
+    pub coord_scale: f64,
+}
+
+impl DimensionInfo {
+    #[must_use]
+    pub fn section_count(&self) -> usize {
+        (self.height.max(16) / 16) as usize
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnState {
+    pub version: Version,
+    pub client_entity_id: i32,
+    pub gamemode: u8,
+    pub dimensions: Vec<DimensionInfo>,
+    pub current_dim_min_y: i32,
+    pub current_dim_sections: usize,
+    pub current_dim_coord_scale: f64,
+    pub biomes_sent: usize,
+    /// entity_id -> 26.4 EntityType ID
+    pub entity_types: HashMap<i32, i32>,
+    pub pending_teleport_id: Option<i32>,
+    pub last_yaw: f32,
+    pub last_pitch: f32,
+    pub game_time: i64,
+    pub day_time: i64,
+    pub advance_time: bool,
+    /// window_id -> 26.4 menu type ID
+    pub open_window_types: HashMap<i32, i32>,
+    /// entity_ids currently wearing a saddle in equipment slot 7 (for 1.21.4 metadata)
+    pub saddled_entities: HashSet<i32>,
+    pub sent_mod_list: bool,
+}
+
+impl ConnState {
+    #[must_use]
+    pub fn new(version: Version) -> Self {
+        Self {
+            version,
+            client_entity_id: -1,
+            gamemode: 0,
+            dimensions: Vec::new(),
+            current_dim_min_y: -64,
+            current_dim_sections: 24,
+            current_dim_coord_scale: 1.0,
+            biomes_sent: 64,
+            entity_types: HashMap::new(),
+            pending_teleport_id: None,
+            last_yaw: 0.0,
+            last_pitch: 0.0,
+            game_time: 0,
+            day_time: 0,
+            advance_time: true,
+            open_window_types: HashMap::new(),
+            saddled_entities: HashSet::new(),
+            sent_mod_list: false,
+        }
+    }
+
+    pub fn set_dimension_by_id(&mut self, dim_id: i32) {
+        if let Some(info) = usize::try_from(dim_id).ok().and_then(|i| self.dimensions.get(i)) {
+            self.current_dim_min_y = info.min_y;
+            self.current_dim_sections = info.section_count();
+            self.current_dim_coord_scale = info.coord_scale;
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ConnRegistry {
+    conns: Mutex<HashMap<u64, ConnState>>,
+}
+
+impl ConnRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            conns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_conn<R>(
+        &self,
+        conn_id: u64,
+        version: Version,
+        f: impl FnOnce(&mut ConnState) -> R,
+    ) -> R {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = guard
+            .entry(conn_id)
+            .or_insert_with(|| ConnState::new(version));
+        state.version = version;
+        f(state)
+    }
+
+    pub fn remove(&self, conn_id: u64) {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.remove(&conn_id);
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+    }
+}

@@ -1,0 +1,411 @@
+use crate::codec::{BufReader, BufWriter, CodecError};
+use crate::generated::packets::sb_play;
+use crate::items;
+use crate::mappings;
+use crate::state::{ConnState, PacketAction, Version};
+
+pub fn translate_serverbound(
+    packet_id: i32,
+    payload: &[u8],
+    conn: &mut ConnState,
+) -> Result<PacketAction, CodecError> {
+    let from = conn.version;
+    let Some(target_id) = mappings::remap_sb_play(packet_id, from) else {
+        return Ok(PacketAction::Cancel { extras: Vec::new() });
+    };
+
+    match target_id {
+        sb_play::ACCEPT_TELEPORTATION => {
+            translate_accept_teleportation(packet_id, target_id, payload, conn)
+        }
+        sb_play::MOVE_PLAYER_POS_ROT => {
+            translate_move_player_pos_rot(packet_id, target_id, payload, conn)
+        }
+        sb_play::MOVE_PLAYER_ROT => translate_move_player_rot(packet_id, target_id, payload, conn),
+        sb_play::CLIENT_TICK_END => {
+            conn.game_time = conn.game_time.saturating_add(1);
+            Ok(pass_or_id_only(packet_id, target_id, payload))
+        }
+        sb_play::CONTAINER_CLOSE => {
+            let mut r = BufReader::new(payload);
+            if let Ok(cid) = r.read_varint() {
+                conn.open_window_types.remove(&cid);
+            }
+            Ok(pass_or_id_only(packet_id, target_id, payload))
+        }
+        sb_play::INTERACT => translate_interact(packet_id, target_id, payload, conn),
+        sb_play::PUNCH => translate_punch(packet_id, target_id, payload, from),
+        sb_play::SPECTATOR_ACTION => {
+            translate_spectator_action(packet_id, target_id, payload, from)
+        }
+        sb_play::PLAYER_ACTION => translate_player_action(target_id, payload, from),
+        sb_play::PLAYER_COMMAND => translate_player_command(packet_id, target_id, payload, from),
+        sb_play::CHANGE_DIFFICULTY => {
+            translate_change_difficulty(packet_id, target_id, payload, from)
+        }
+        sb_play::SIGN_UPDATE => translate_sign_update(packet_id, target_id, payload, from),
+        sb_play::CHAT | sb_play::CHAT_COMMAND_SIGNED => {
+            if from >= Version::V1_21_5 {
+                return Ok(pass_or_id_only(packet_id, target_id, payload));
+            }
+            let mut out = Vec::with_capacity(payload.len() + 1);
+            out.extend_from_slice(payload);
+            out.push(0); // 1.21.5+ fingerprint checksum
+            Ok(PacketAction::Rewrite {
+                packet_id: target_id,
+                payload: out,
+                extras: Vec::new(),
+            })
+        }
+        sb_play::CONTAINER_CLICK => translate_container_click(target_id, payload, from),
+        sb_play::SET_CREATIVE_MODE_SLOT => translate_creative_slot(target_id, payload, from),
+        sb_play::DEBUG_SUBSCRIPTION_REQUEST => {
+            translate_debug_subscription(packet_id, target_id, payload, from)
+        }
+        _ => Ok(pass_or_id_only(packet_id, target_id, payload)),
+    }
+}
+
+fn pass_or_id_only(orig_id: i32, target_id: i32, payload: &[u8]) -> PacketAction {
+    if orig_id == target_id {
+        PacketAction::Pass
+    } else {
+        PacketAction::Rewrite {
+            packet_id: target_id,
+            payload: payload.to_vec(),
+            extras: Vec::new(),
+        }
+    }
+}
+
+fn translate_accept_teleportation(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    conn: &mut ConnState,
+) -> Result<PacketAction, CodecError> {
+    if conn.version >= Version::V26_3 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let tp_id = r.read_varint()?;
+    conn.pending_teleport_id = Some(tp_id);
+    // <= 26.2 clients send MOVE_PLAYER_POS_ROT right after ACCEPT_TELEPORTATION
+    Ok(PacketAction::Cancel { extras: Vec::new() })
+}
+
+fn translate_move_player_pos_rot(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    conn: &mut ConnState,
+) -> Result<PacketAction, CodecError> {
+    let mut r = BufReader::new(payload);
+    let x = r.read_f64()?;
+    let y = r.read_f64()?;
+    let z = r.read_f64()?;
+    let yaw = r.read_f32()?;
+    let pitch = r.read_f32()?;
+    let _flags = r.read_u8()?;
+
+    conn.last_yaw = yaw;
+    conn.last_pitch = pitch;
+
+    if conn.version <= Version::V26_2
+        && let Some(tp_id) = conn.pending_teleport_id.take()
+    {
+        let mut w = BufWriter::with_capacity(37);
+        w.write_varint(tp_id);
+        w.write_f64(x);
+        w.write_f64(y);
+        w.write_f64(z);
+        w.write_f32(yaw);
+        w.write_f32(pitch);
+        return Ok(PacketAction::Rewrite {
+            packet_id: sb_play::ACCEPT_TELEPORTATION,
+            payload: w.into_vec(),
+            extras: Vec::new(),
+        });
+    }
+
+    Ok(pass_or_id_only(orig_id, target_id, payload))
+}
+
+fn translate_move_player_rot(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    conn: &mut ConnState,
+) -> Result<PacketAction, CodecError> {
+    let mut r = BufReader::new(payload);
+    conn.last_yaw = r.read_f32()?;
+    conn.last_pitch = r.read_f32()?;
+    Ok(pass_or_id_only(orig_id, target_id, payload))
+}
+
+fn translate_interact(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    conn: &ConnState,
+) -> Result<PacketAction, CodecError> {
+    if conn.version >= Version::V26_1 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let entity_id = r.read_varint()?;
+    let action = r.read_varint()?;
+    match action {
+        // Interact (0) is dropped because vanilla <=1.21.11 clients always also send InteractAt (2)
+        0 => Ok(PacketAction::Cancel { extras: Vec::new() }),
+        1 => {
+            let _sneaking = r.read_bool()?;
+            let mut w = BufWriter::with_capacity(6);
+            if conn.gamemode == 3 {
+                // Spectator attack spectates entity in >= 26.3 (`OPTIONAL_VAR_INT(entity_id + 1)`)
+                w.write_varint(entity_id.saturating_add(1));
+                Ok(PacketAction::Rewrite {
+                    packet_id: sb_play::SPECTATOR_ACTION,
+                    payload: w.into_vec(),
+                    extras: Vec::new(),
+                })
+            } else {
+                w.write_varint(entity_id);
+                Ok(PacketAction::Rewrite {
+                    packet_id: sb_play::ATTACK,
+                    payload: w.into_vec(),
+                    extras: Vec::new(),
+                })
+            }
+        }
+        2 => {
+            let x = f64::from(r.read_f32()?);
+            let y = f64::from(r.read_f32()?);
+            let z = f64::from(r.read_f32()?);
+            let hand = r.read_varint()?;
+            let sneaking = r.read_bool()?;
+            let mut w = BufWriter::with_capacity(16);
+            w.write_varint(entity_id);
+            w.write_varint(hand);
+            w.write_lp_vec3([x, y, z]);
+            w.write_bool(sneaking);
+            Ok(PacketAction::Rewrite {
+                packet_id: sb_play::INTERACT,
+                payload: w.into_vec(),
+                extras: Vec::new(),
+            })
+        }
+        _ => Ok(PacketAction::Cancel { extras: Vec::new() }),
+    }
+}
+
+fn translate_punch(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    if from >= Version::V26_3 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let hand = r.read_varint()?;
+    if hand == 1 {
+        return Ok(PacketAction::Cancel { extras: Vec::new() });
+    }
+    Ok(PacketAction::Rewrite {
+        packet_id: sb_play::PUNCH,
+        payload: Vec::new(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_spectator_action(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    if from >= Version::V26_2 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let entity_id = r.read_varint()?;
+    let mut w = BufWriter::with_capacity(5);
+    w.write_varint(entity_id.saturating_add(1));
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_player_action(
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    let mut r = BufReader::new(payload);
+    let mut status = r.read_varint()?;
+    if from <= Version::V26_2 && status >= 1 {
+        status += 1; // ChangeDestroyDirection inserted at 1 in 26.3
+    }
+    if status >= 7 {
+        status += 1; // CancelUseItem inserted at 7 in 26.4
+    }
+    let mut w = BufWriter::with_capacity(payload.len() + 1);
+    w.write_varint(status);
+    w.write_bytes(r.read_remaining());
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_player_command(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    if from >= Version::V1_21_6 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let entity_id = r.read_varint()?;
+    let action = r.read_varint()?;
+    if action < 2 {
+        return Ok(PacketAction::Cancel { extras: Vec::new() });
+    }
+    let jump_boost = r.read_varint()?;
+    let mut w = BufWriter::with_capacity(payload.len());
+    w.write_varint(entity_id);
+    w.write_varint(action - 2);
+    w.write_varint(jump_boost);
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_change_difficulty(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    if from >= Version::V1_21_6 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let diff = r.read_u8()?;
+    let mut w = BufWriter::with_capacity(2);
+    w.write_varint(i32::from(diff));
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_sign_update(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    if from >= Version::V26_3 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let pos = r.read_i64()?;
+    let is_front = r.read_bool()?;
+    let mut w = BufWriter::with_capacity(payload.len() + 1);
+    w.write_i64(pos);
+    for _ in 0..4 {
+        w.write_string(&r.read_string()?);
+    }
+    w.write_varint(i32::from(is_front));
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_container_click(
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    let mut r = BufReader::new(payload);
+    let mut w = BufWriter::with_capacity(payload.len());
+    w.write_varint(r.read_varint()?); // sync_id
+    w.write_varint(r.read_varint()?); // state_id
+    w.write_i16(r.read_i16()?); // slot
+    w.write_i8(r.read_i8()?); // button
+    w.write_varint(r.read_varint()?); // mode
+
+    let count = r.read_varint_len("click_changed_slots")?;
+    w.write_varint(count as i32);
+    for _ in 0..count {
+        w.write_i16(r.read_i16()?);
+        if from <= Version::V1_21_4 {
+            items::translate_slot_to_hashed_26_4(&mut r, &mut w)?;
+        } else {
+            items::translate_hashed_slot_o2n(&mut r, &mut w, from)?;
+        }
+    }
+    if from <= Version::V1_21_4 {
+        items::translate_slot_to_hashed_26_4(&mut r, &mut w)?;
+    } else {
+        items::translate_hashed_slot_o2n(&mut r, &mut w, from)?;
+    }
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_creative_slot(
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    let mut r = BufReader::new(payload);
+    let mut w = BufWriter::with_capacity(payload.len());
+    w.write_i16(r.read_i16()?);
+    items::translate_creative_slot_o2n(&mut r, &mut w, from)?;
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_debug_subscription(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    from: Version,
+) -> Result<PacketAction, CodecError> {
+    if from >= Version::V1_21_9 {
+        return Ok(pass_or_id_only(orig_id, target_id, payload));
+    }
+    let mut r = BufReader::new(payload);
+    let sample_type = r.read_varint()?;
+    if sample_type != 0 {
+        return Ok(PacketAction::Cancel { extras: Vec::new() });
+    }
+    let mut w = BufWriter::with_capacity(2);
+    w.write_varint(1); // subscription count
+    w.write_varint(0); // DEDICATED_SERVER_TICK_TIME
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}

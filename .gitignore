@@ -1,0 +1,6 @@
+/target
+/.ref
+/.scratch
+/pumpkinvia-research.md
+tools/__pycache__/
+*.pyc

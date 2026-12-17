@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-lint:
+    name: Format, Test & Clippy (pumpkinvia-core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo test -p pumpkinvia-core --all-targets
+      - run: cargo clippy -p pumpkinvia-core --all-targets -- -D warnings
+
+  build-wasm:
+    name: Build WASM (wasm32-wasip3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip3
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p pumpkinvia --target wasm32-wasip3 -- -D warnings
+      - run: cargo build --release -p pumpkinvia --target wasm32-wasip3
+      - run: ls -lh target/wasm32-wasip3/release/pumpkinvia.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pumpkinvia-wasm
+          path: target/wasm32-wasip3/release/pumpkinvia.wasm
+
+  build-native:
+    name: Build Native WIT (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: pumpkinvia-native-linux-x86_64
+            artifact_path: target/release/libpumpkinvia.so
+            check_linux_symbols: "true"
+          - os: windows-latest
+            artifact_name: pumpkinvia-native-windows-x86_64
+            artifact_path: target/release/pumpkinvia.dll
+            check_linux_symbols: "false"
+          - os: macos-latest
+            artifact_name: pumpkinvia-native-macos-arm64
+            artifact_path: target/release/libpumpkinvia.dylib
+            check_linux_symbols: "false"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p pumpkinvia -- -D warnings
+      - run: cargo build --release -p pumpkinvia
+      - name: Verify native WIT symbols (Linux)
+        if: matrix.check_linux_symbols == 'true'
+        run: |
+          ls -lh target/release/libpumpkinvia.so
+          nm -D target/release/libpumpkinvia.so | grep -q __pumpkin_native_wit_set_import_resolver
+          nm -D target/release/libpumpkinvia.so | grep -q __pumpkin_native_wit_cabi_realloc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_path }}
