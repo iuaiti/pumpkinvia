@@ -1480,11 +1480,11 @@ fn registry_fast_path_and_downgrade_fixes() {
     let wv_out = read_nameless(&mut r).unwrap().unwrap();
     assert!(wv_out.get("baby_assets").is_none());
 
-    // 3) wolf_sound_variant inline fallback for unknown sound
+    // 3) wolf_sound_variant inline fallback for removed vanilla sound
     let mut adult = NbtTag::empty_compound();
     adult.insert(
         "hurt_sound",
-        NbtTag::String("minecraft:entity.custom.nonexistent_26_4".to_owned()),
+        NbtTag::String("minecraft:entity.nautilus.ambient".to_owned()),
     );
     let mut wsv = NbtTag::empty_compound();
     wsv.insert("adult_sounds", adult);
@@ -1765,13 +1765,16 @@ fn misc_protocol_bug_fixes() {
     assert!(mc1_entries.contains(&(14, 4, DecodedMetaVal::String("say hi".to_owned()))));
     assert!(mc1_entries.contains(&(13, 8, DecodedMetaVal::Bool(true))));
 
-    // Turtle 1.21.4: idx 17 -> 18 and idx 20 -> 21 (NOT 24!)
+    // Turtle 1.21.4: 26.4 idx 17 (age_locked) dropped, idx 18 -> 18, idx 21 -> 21 (NOT 24!)
     let mut tw = BufWriter::new();
     tw.write_varint(61);
     tw.write_u8(17);
     tw.write_varint(8);
+    tw.write_bool(false);
+    tw.write_u8(18);
+    tw.write_varint(8);
     tw.write_bool(true);
-    tw.write_u8(20);
+    tw.write_u8(21);
     tw.write_varint(8);
     tw.write_bool(false);
     tw.write_u8(0xFF);
