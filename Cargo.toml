@@ -13,7 +13,7 @@ description = "In-process Minecraft Java Edition multiversion (1.21.4 - 26.3) pl
 crate-type = ["cdylib"]
 
 [dependencies]
-pumpkin-plugin-api = "0.3.0+26.4-26.70"
+pumpkin-plugin-api = "0.3.0"
 pumpkinvia-core = { path = "crates/pumpkinvia-core" }
 tracing = "0.1"
 

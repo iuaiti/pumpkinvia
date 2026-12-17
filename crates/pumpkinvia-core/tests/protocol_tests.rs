@@ -566,7 +566,7 @@ fn entities_particles_and_items() {
 
     let mut md = BufWriter::new();
     md.write_varint(56);
-    md.write_u8(17); // Frog variant metadata index
+    md.write_u8(18); // Frog variant metadata index in 26.4 (17 is age_locked)
     md.write_varint(27); // 26.4 FrogVariant type ID
     md.write_varint(0); // Cold in Pumpkin 26.4
     md.write_u8(0xFF);

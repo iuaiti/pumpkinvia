@@ -8,6 +8,8 @@ use crate::particles;
 use crate::state::{ConnState, ExtraPacket, PacketAction, Version};
 use crate::text;
 
+type InlinePaintingVariant = (i32, i32, String, Option<NbtTag>, Option<NbtTag>);
+
 /// 26.4 `EntityDataType` IDs (`0..=43`)
 #[derive(Clone)]
 enum EntityDataVal {
@@ -34,10 +36,7 @@ enum EntityDataVal {
     Pose(i32),
     RegistryVarInt(i32), // cat/cow/wolf/frog/pig/chicken/sound variants & zombie nautilus
     OptGlobalPos(Option<(String, i64)>),
-    PaintingVariant(
-        i32,
-        Option<(i32, i32, String, Option<NbtTag>, Option<NbtTag>)>,
-    ),
+    PaintingVariant(i32, Option<InlinePaintingVariant>),
     SnifferState(i32),
     ArmadilloState(i32),
     CopperGolemState(i32),
@@ -1070,7 +1069,7 @@ fn shift_indices_down(entries: &mut Vec<(u8, i32, EntityDataVal)>, threshold: u8
     }
 }
 
-fn shift_indices_up(entries: &mut Vec<(u8, i32, EntityDataVal)>, threshold: u8) {
+fn shift_indices_up(entries: &mut [(u8, i32, EntityDataVal)], threshold: u8) {
     for (idx, _, _) in entries.iter_mut() {
         if *idx >= threshold {
             *idx = idx.saturating_add(1);

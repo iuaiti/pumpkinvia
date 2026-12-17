@@ -80,6 +80,9 @@ pub fn translate_transfer(mapped_id: i32, payload: &[u8]) -> Result<PacketAction
     })
 }
 
+type TagEntry = (String, Vec<i32>);
+type TagRegistryEntry = (String, Vec<TagEntry>);
+
 pub fn translate_update_tags(
     mapped_id: i32,
     payload: &[u8],
@@ -91,7 +94,7 @@ pub fn translate_update_tags(
     let removed_regs = REMOVED_REGISTRIES[vi];
     let removed_tag_regs = TAG_REMOVED_REGISTRIES[vi];
 
-    let mut out_regs: Vec<(String, Vec<(String, Vec<i32>)>)> = Vec::with_capacity(reg_count);
+    let mut out_regs: Vec<TagRegistryEntry> = Vec::with_capacity(reg_count);
 
     for _ in 0..reg_count {
         let reg_name = r.read_string()?;
@@ -389,11 +392,7 @@ fn parse_color_nbt(tag: &NbtTag) -> Option<i32> {
         NbtTag::Int(v) => Some(*v),
         NbtTag::String(s) => {
             let hex = s.strip_prefix('#').unwrap_or(s);
-            u32::from_str_radix(hex, 16).ok().map(
-                |v| {
-                    if hex.len() <= 6 { v as i32 } else { v as i32 }
-                },
-            )
+            u32::from_str_radix(hex, 16).ok().map(|v| v as i32)
         }
         NbtTag::List(_, items) if items.len() >= 3 => {
             let chan = |idx: usize| -> i32 {
@@ -863,10 +862,10 @@ fn mutate_enchantment_effects_nbt(tag: &mut NbtTag, target: Version) {
                     tag.insert("sound", first);
                 }
             }
-            if let Some(attr) = tag.get_str("attribute").map(str::to_owned) {
-                if let Some(mapped) = mappings::remap_name("attributes", &attr, target) {
-                    tag.insert("attribute", NbtTag::String(mapped));
-                }
+            if let Some(attr) = tag.get_str("attribute").map(str::to_owned)
+                && let Some(mapped) = mappings::remap_name("attributes", &attr, target)
+            {
+                tag.insert("attribute", NbtTag::String(mapped));
             }
             if let Some(sound) = tag.get_mut("sound") {
                 mutate_sound_holder_nbt(sound, target);
@@ -977,10 +976,8 @@ fn mutate_loot_condition(cond: &mut NbtTag, target: Version) {
             if bare == "entity_properties"
                 && let Some(pred) = cond.get_mut("predicate")
             {
-                if target <= Version::V26_1 {
-                    if !pred.rename_key("minecraft:entity_type", "type") {
-                        pred.rename_key("entity_type", "type");
-                    }
+                if target <= Version::V26_1 && !pred.rename_key("minecraft:entity_type", "type") {
+                    pred.rename_key("entity_type", "type");
                 }
                 for key in ["type", "entity_type", "minecraft:entity_type"] {
                     if let Some(NbtTag::String(et)) = pred.get(key).cloned()

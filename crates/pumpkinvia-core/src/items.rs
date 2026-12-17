@@ -11,9 +11,10 @@ struct RawComponent {
     bytes: Vec<u8>,
 }
 
-fn read_sound_event_26_4(
-    r: &mut BufReader<'_>,
-) -> Result<(i32, Option<(String, Option<f32>)>), CodecError> {
+type DirectSoundEvent = (String, Option<f32>);
+type SoundEvent26_4 = (i32, Option<DirectSoundEvent>);
+
+fn read_sound_event_26_4(r: &mut BufReader<'_>) -> Result<SoundEvent26_4, CodecError> {
     let raw = r.read_varint()?;
     if raw == 0 {
         let name = r.read_string()?;
@@ -28,7 +29,7 @@ fn read_sound_event_26_4(
 fn write_sound_event_mapped(
     w: &mut BufWriter,
     raw: i32,
-    direct: &Option<(String, Option<f32>)>,
+    direct: &Option<DirectSoundEvent>,
     target: Version,
 ) {
     if raw == 0 {
