@@ -2,6 +2,9 @@
 
 In-process Java Edition multiversion plugin for **Pumpkin 26.4** (protocol `778`), built against `pumpkin-plugin-api` (`0.3.0+26.4-26.70`).
 
+> [!WARNING]
+> **Beta Release:** PumpkinVia is currently in early **beta** and under active development. Protocol translation (`1.21.4`–`26.3` → Pumpkin `26.4`) may still contain bugs, chunk/rendering glitches, intermittent lag, or proxy/compatibility issues, and upstream Pumpkin `26.4` is also changing rapidly. **Back up your worlds and test thoroughly before using on a live server.**
+
 No external proxy is required: PumpkinVia registers older protocol versions directly with Pumpkin via `Context::register_java_versions` and translates Login, Configuration, and Play packets inside the server process.
 
 ## Supported Client Versions
@@ -23,7 +26,7 @@ No external proxy is required: PumpkinVia registers older protocol versions dire
 
 ## Installation (WASM)
 
-Download the `pumpkinvia-wasm` artifact (`pumpkinvia.wasm`) from the latest **GitHub Actions** run and drop it into your Pumpkin server's `plugins/` directory:
+Download `pumpkinvia.wasm` from the latest **[GitHub Releases](https://github.com/iuaiti/pumpkinvia/releases)** page (or download the `pumpkinvia-wasm` artifact from the latest **GitHub Actions** run) and drop it into your Pumpkin server's `plugins/` directory:
 
 - **WebAssembly component (`wasm32-wasip3`)**: `pumpkinvia.wasm` (sandboxed via Wasmtime, supports unload/reload).
 
