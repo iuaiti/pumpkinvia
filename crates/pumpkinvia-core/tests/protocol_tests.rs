@@ -1942,7 +1942,10 @@ fn config_test_environment_test_instance_and_potion_tags() {
     // 2) test_instance: string reference kept; inline clock_time rewritten to time_of_day
     let mut always_pass = NbtTag::empty_compound();
     always_pass.insert("type", NbtTag::String("minecraft:function".to_owned()));
-    always_pass.insert("environment", NbtTag::String("minecraft:default".to_owned()));
+    always_pass.insert(
+        "environment",
+        NbtTag::String("minecraft:default".to_owned()),
+    );
     always_pass.insert("structure", NbtTag::String("minecraft:empty".to_owned()));
 
     let mut inline_ct = NbtTag::empty_compound();
