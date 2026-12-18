@@ -198,6 +198,7 @@ fn remap_tag_ids(bare_reg: &str, ids: &[i32], target: Version) -> Vec<i32> {
         "item" => Some("items"),
         "entity_type" => Some("entities"),
         "enchantment" => Some("enchantments"),
+        "potion" => Some("potions"),
         _ => None,
     };
     let Some(map_key) = key else {
@@ -222,7 +223,7 @@ fn registry_needs_mutation(bare_reg: &str, target: Version) -> bool {
         | "instrument" => true,
         "trim_material" => target <= Version::V26_2,
         "wolf_variant" | "frog_variant" | "chicken_variant" | "cow_variant" | "pig_variant"
-        | "cat_variant" => target <= Version::V1_21_11,
+        | "cat_variant" | "test_environment" | "test_instance" => target <= Version::V1_21_11,
         "trim_pattern" | "painting_variant" | "dialog" => target <= Version::V1_21_9,
         _ => false,
     }
@@ -648,6 +649,12 @@ fn mutate_registry_nbt(bare_reg: &str, entry_id: &str, root: &mut NbtTag, target
             }
             if let Some(se) = root.get_mut("sound_event") {
                 mutate_sound_holder_nbt(se, target);
+            }
+        }
+        "test_environment" => mutate_test_environment(root, target),
+        "test_instance" => {
+            if let Some(env) = root.get_mut("environment") {
+                mutate_test_environment(env, target);
             }
         }
         "dialog" => mutate_dialog_nbt(root, target),
@@ -1255,5 +1262,46 @@ fn mutate_dialog_nbt(tag: &mut NbtTag, target: Version) {
         for item in items {
             mutate_dialog_nbt(item, target);
         }
+    }
+}
+
+fn replace_with_empty_test_env(tag: &mut NbtTag) {
+    *tag = NbtTag::empty_compound();
+    tag.insert("type", NbtTag::String("minecraft:all_of".to_owned()));
+    tag.insert("definitions", NbtTag::List(10, Vec::new()));
+}
+
+fn mutate_test_environment(tag: &mut NbtTag, target: Version) {
+    if target > Version::V1_21_11 || tag.as_compound().is_none() {
+        return;
+    }
+    let Some(kind) = tag.get_str("type").map(str::to_owned) else {
+        return;
+    };
+    let bare = kind.strip_prefix("minecraft:").unwrap_or(&kind);
+    match bare {
+        "all_of" => {
+            if let Some(NbtTag::List(_, defs)) = tag.get_mut("definitions") {
+                for def in defs {
+                    mutate_test_environment(def, target);
+                }
+            }
+        }
+        "clock_time" => {
+            tag.remove("clock");
+            tag.insert("type", NbtTag::String("minecraft:time_of_day".to_owned()));
+            let time = tag.get_i32("time").unwrap_or(0).max(0);
+            tag.insert("time", NbtTag::Int(time));
+        }
+        "game_rules" => {
+            if target <= Version::V1_21_9
+                && tag.get("rules").is_some()
+                && tag.get("bool_rules").is_none()
+            {
+                replace_with_empty_test_env(tag);
+            }
+        }
+        "time_of_day" | "weather" | "function" => {}
+        _ => replace_with_empty_test_env(tag),
     }
 }

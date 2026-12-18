@@ -1406,8 +1406,12 @@ fn realistic_24_section_chunk_all_versions_and_throughput() {
 fn registry_fast_path_and_downgrade_fixes() {
     let reg = ConnRegistry::new();
 
-    // 1) Unmutated registries (test_instance, damage_type) pass zero-copy when IDs match
-    for reg_name in ["minecraft:test_instance", "minecraft:damage_type"] {
+    // 1) Unmutated registries (banner_pattern, damage_type) pass zero-copy when IDs match
+    for (version, reg_name) in [
+        (Version::V1_21_5, "minecraft:banner_pattern"),
+        (Version::V1_21_5, "minecraft:damage_type"),
+        (Version::V26_1, "minecraft:test_instance"),
+    ] {
         let mut rw = BufWriter::new();
         rw.write_string(reg_name);
         rw.write_varint(1);
@@ -1420,7 +1424,7 @@ fn registry_fast_path_and_downgrade_fixes() {
             translate_preplay_clientbound(
                 &reg,
                 850,
-                Version::V1_21_5,
+                version,
                 PrePlayState::Config,
                 cb_config::REGISTRY_DATA,
                 rw.as_slice(),
@@ -1797,4 +1801,237 @@ fn misc_protocol_bug_fixes() {
             (21, 8, DecodedMetaVal::Bool(false)),
         ]
     );
+}
+
+#[test]
+fn config_test_environment_test_instance_and_potion_tags() {
+    let reg = ConnRegistry::new();
+
+    // 1) test_environment: clock_time -> time_of_day (<= 1.21.11), rules dropped (<= 1.21.9)
+    let mut rules = NbtTag::empty_compound();
+    rules.insert("minecraft:advance_time", NbtTag::Byte(0));
+    rules.insert("minecraft:random_tick_speed", NbtTag::Int(7));
+    let mut game_rules = NbtTag::empty_compound();
+    game_rules.insert("type", NbtTag::String("minecraft:game_rules".to_owned()));
+    game_rules.insert("rules", rules);
+
+    let mut clock_time = NbtTag::empty_compound();
+    clock_time.insert("type", NbtTag::String("minecraft:clock_time".to_owned()));
+    clock_time.insert("clock", NbtTag::String("minecraft:overworld".to_owned()));
+    clock_time.insert("time", NbtTag::Int(18000));
+
+    let mut weather = NbtTag::empty_compound();
+    weather.insert("type", NbtTag::String("minecraft:weather".to_owned()));
+    weather.insert("weather", NbtTag::String("thunder".to_owned()));
+
+    let mut func = NbtTag::empty_compound();
+    func.insert("type", NbtTag::String("minecraft:function".to_owned()));
+    func.insert(
+        "setup",
+        NbtTag::String("pumpkin:test_environment_setup".to_owned()),
+    );
+
+    let mut test_env = NbtTag::empty_compound();
+    test_env.insert("type", NbtTag::String("minecraft:all_of".to_owned()));
+    test_env.insert(
+        "definitions",
+        NbtTag::List(10, vec![game_rules, clock_time, weather, func]),
+    );
+
+    let mut tew = BufWriter::new();
+    tew.write_string("minecraft:test_environment");
+    tew.write_varint(1);
+    tew.write_string("pumpkin:environment_with_function");
+    tew.write_bool(true);
+    write_nameless(&mut tew, Some(&test_env));
+
+    // V1_21_11: keeps rules-based game_rules, rewrites clock_time -> time_of_day
+    let act = translate_preplay_clientbound(
+        &reg,
+        910,
+        Version::V1_21_11,
+        PrePlayState::Config,
+        cb_config::REGISTRY_DATA,
+        tew.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload, .. } = act else {
+        panic!("expected Rewrite for V1_21_11");
+    };
+    let mut r = BufReader::new(&payload);
+    assert_eq!(r.read_string().unwrap(), "minecraft:test_environment");
+    assert_eq!(r.read_varint().unwrap(), 1);
+    assert_eq!(
+        r.read_string().unwrap(),
+        "pumpkin:environment_with_function"
+    );
+    assert!(r.read_bool().unwrap());
+    let env_12111 = read_nameless(&mut r).unwrap().unwrap();
+    let NbtTag::List(_, defs_12111) = env_12111.get("definitions").unwrap() else {
+        panic!("expected definitions list");
+    };
+    assert_eq!(defs_12111.len(), 4);
+    assert_eq!(defs_12111[0].get_str("type"), Some("minecraft:game_rules"));
+    assert!(defs_12111[0].get("rules").is_some());
+    assert_eq!(defs_12111[1].get_str("type"), Some("minecraft:time_of_day"));
+    assert!(defs_12111[1].get("clock").is_none());
+    assert_eq!(defs_12111[1].get_i32("time"), Some(18000));
+    assert_eq!(defs_12111[2].get_str("type"), Some("minecraft:weather"));
+    assert_eq!(defs_12111[3].get_str("type"), Some("minecraft:function"));
+
+    // V1_21_9: downgrades rules-based game_rules to empty all_of and clock_time -> time_of_day
+    let act = translate_preplay_clientbound(
+        &reg,
+        911,
+        Version::V1_21_9,
+        PrePlayState::Config,
+        cb_config::REGISTRY_DATA,
+        tew.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload, .. } = act else {
+        panic!("expected Rewrite for V1_21_9");
+    };
+    let mut r = BufReader::new(&payload);
+    let _ = r.read_string().unwrap();
+    let _ = r.read_varint().unwrap();
+    let _ = r.read_string().unwrap();
+    assert!(r.read_bool().unwrap());
+    let env_1219 = read_nameless(&mut r).unwrap().unwrap();
+    let NbtTag::List(_, defs_1219) = env_1219.get("definitions").unwrap() else {
+        panic!("expected definitions list");
+    };
+    assert_eq!(defs_1219.len(), 4);
+    assert_eq!(defs_1219[0].get_str("type"), Some("minecraft:all_of"));
+    let NbtTag::List(_, empty_defs) = defs_1219[0].get("definitions").unwrap() else {
+        panic!("expected empty definitions");
+    };
+    assert!(empty_defs.is_empty());
+    assert_eq!(defs_1219[1].get_str("type"), Some("minecraft:time_of_day"));
+    assert!(defs_1219[1].get("clock").is_none());
+    assert_eq!(defs_1219[1].get_i32("time"), Some(18000));
+
+    // V26_1: passes untouched
+    assert!(matches!(
+        translate_preplay_clientbound(
+            &reg,
+            912,
+            Version::V26_1,
+            PrePlayState::Config,
+            cb_config::REGISTRY_DATA,
+            tew.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Pass
+    ));
+
+    // V1_21_4: cancelled completely
+    assert!(matches!(
+        translate_preplay_clientbound(
+            &reg,
+            913,
+            Version::V1_21_4,
+            PrePlayState::Config,
+            cb_config::REGISTRY_DATA,
+            tew.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Cancel { .. }
+    ));
+
+    // 2) test_instance: string reference kept; inline clock_time rewritten to time_of_day
+    let mut always_pass = NbtTag::empty_compound();
+    always_pass.insert("type", NbtTag::String("minecraft:function".to_owned()));
+    always_pass.insert("environment", NbtTag::String("minecraft:default".to_owned()));
+    always_pass.insert("structure", NbtTag::String("minecraft:empty".to_owned()));
+
+    let mut inline_ct = NbtTag::empty_compound();
+    inline_ct.insert("type", NbtTag::String("minecraft:clock_time".to_owned()));
+    inline_ct.insert("clock", NbtTag::String("minecraft:overworld".to_owned()));
+    inline_ct.insert("time", NbtTag::Int(6000));
+    let mut inline_env = NbtTag::empty_compound();
+    inline_env.insert("type", NbtTag::String("minecraft:all_of".to_owned()));
+    inline_env.insert("definitions", NbtTag::List(10, vec![inline_ct]));
+
+    let mut inline_inst = NbtTag::empty_compound();
+    inline_inst.insert("type", NbtTag::String("minecraft:function".to_owned()));
+    inline_inst.insert("environment", inline_env);
+    inline_inst.insert("structure", NbtTag::String("minecraft:empty".to_owned()));
+
+    let mut tiw = BufWriter::new();
+    tiw.write_string("minecraft:test_instance");
+    tiw.write_varint(2);
+    tiw.write_string("minecraft:always_pass");
+    tiw.write_bool(true);
+    write_nameless(&mut tiw, Some(&always_pass));
+    tiw.write_string("pumpkin:inline_environment");
+    tiw.write_bool(true);
+    write_nameless(&mut tiw, Some(&inline_inst));
+
+    let act = translate_preplay_clientbound(
+        &reg,
+        914,
+        Version::V1_21_11,
+        PrePlayState::Config,
+        cb_config::REGISTRY_DATA,
+        tiw.as_slice(),
+    )
+    .unwrap();
+    let PacketAction::Rewrite { payload, .. } = act else {
+        panic!("expected Rewrite for test_instance");
+    };
+    let mut r = BufReader::new(&payload);
+    assert_eq!(r.read_string().unwrap(), "minecraft:test_instance");
+    assert_eq!(r.read_varint().unwrap(), 2);
+    assert_eq!(r.read_string().unwrap(), "minecraft:always_pass");
+    assert!(r.read_bool().unwrap());
+    let inst0 = read_nameless(&mut r).unwrap().unwrap();
+    assert_eq!(inst0.get_str("environment"), Some("minecraft:default"));
+    assert_eq!(r.read_string().unwrap(), "pumpkin:inline_environment");
+    assert!(r.read_bool().unwrap());
+    let inst1 = read_nameless(&mut r).unwrap().unwrap();
+    let env1 = inst1.get("environment").unwrap();
+    let NbtTag::List(_, defs) = env1.get("definitions").unwrap() else {
+        panic!("expected inline definitions");
+    };
+    assert_eq!(defs[0].get_str("type"), Some("minecraft:time_of_day"));
+    assert!(defs[0].get("clock").is_none());
+    assert_eq!(defs[0].get_i32("time"), Some(6000));
+
+    // 3) UPDATE_TAGS potion remapping drops 26.4-only potion IDs (46, 47) on <= 26.3
+    let mut ptw = BufWriter::new();
+    ptw.write_varint(1);
+    ptw.write_string("minecraft:potion");
+    ptw.write_varint(1);
+    ptw.write_string("minecraft:tradeable");
+    ptw.write_varint(5);
+    for id in [0, 4, 45, 46, 47] {
+        ptw.write_varint(id);
+    }
+    for v in [Version::V1_21_11, Version::V26_3] {
+        let act = translate_preplay_clientbound(
+            &reg,
+            915,
+            v,
+            PrePlayState::Config,
+            cb_config::UPDATE_TAGS,
+            ptw.as_slice(),
+        )
+        .unwrap();
+        let PacketAction::Rewrite { payload, .. } = act else {
+            panic!("expected Rewrite for {v:?}");
+        };
+        let mut r = BufReader::new(&payload);
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_string().unwrap(), "minecraft:potion");
+        assert_eq!(r.read_varint().unwrap(), 1);
+        assert_eq!(r.read_string().unwrap(), "minecraft:tradeable");
+        let n = r.read_varint().unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..n {
+            ids.push(r.read_varint().unwrap());
+        }
+        assert_eq!(ids, vec![0, 4, 45]);
+        assert_eq!(r.remaining(), 0);
+    }
 }
