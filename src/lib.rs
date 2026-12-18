@@ -309,7 +309,7 @@ impl Plugin for PumpkinVia {
         PluginMetadata {
             name: "pumpkinvia".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            authors: vec!["PumpkinVia Contributors".to_owned()],
+            authors: vec!["iuaititi".to_owned()],
             description: "In-process Minecraft Java Edition multiversion (1.21.4 - 26.3) plugin for Pumpkin 26.4".to_owned(),
             dependencies: Vec::new(),
             permissions: Vec::new(),

@@ -6,6 +6,7 @@ members = [".", "crates/pumpkinvia-core"]
 name = "pumpkinvia"
 version = "0.1.0"
 edition = "2024"
+authors = ["iuaititi"]
 license = "GPL-3.0-only"
 description = "In-process Minecraft Java Edition multiversion (1.21.4 - 26.3) plugin for Pumpkin 26.4"
 

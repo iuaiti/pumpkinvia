@@ -2,6 +2,7 @@
 name = "pumpkinvia-core"
 version = "0.1.0"
 edition = "2024"
+authors = ["iuaititi"]
 license = "GPL-3.0-only"
 description = "Protocol translation engine and mapping tables for PumpkinVia (1.21.4 - 26.3 -> 26.4)"
 
