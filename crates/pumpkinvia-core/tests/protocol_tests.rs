@@ -2120,7 +2120,11 @@ fn v26_4_passthrough_and_set_game_rule_26_4_1() {
     assert_eq!(bs_table.len(), usize::from(BLOCK_STATE_COUNTS[9]));
     assert_eq!(bs_table[1234], 1234);
     assert_eq!(
-        mappings::remap_name("sounds", "minecraft:entity.nautilus.ambient", Version::V26_4),
+        mappings::remap_name(
+            "sounds",
+            "minecraft:entity.nautilus.ambient",
+            Version::V26_4
+        ),
         Some("minecraft:entity.nautilus.ambient".to_owned())
     );
     assert_eq!(
@@ -2156,8 +2160,7 @@ fn v26_4_passthrough_and_set_game_rule_26_4_1() {
         sb_play::PLAYER_ACTION,
         pa.as_slice(),
     )
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Rewrite for 26.3 PLAYER_ACTION");
     };
     assert_eq!(BufReader::new(&pa263).read_varint().unwrap(), 8);
