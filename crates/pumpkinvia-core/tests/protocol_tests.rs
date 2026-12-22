@@ -371,7 +371,11 @@ fn login_and_respawn_play_across_all_versions() {
 
     for v in Version::ALL {
         let act = translate_play_clientbound(&reg, 100, v, cb_play::LOGIN, &login_payload).unwrap();
-        assert!(matches!(act, PacketAction::Rewrite { .. }));
+        if v == Version::V26_4 {
+            assert_eq!(act, PacketAction::Pass);
+        } else {
+            assert!(matches!(act, PacketAction::Rewrite { .. }));
+        }
     }
 
     // Also test RESPAWN -> 1.21.4
@@ -445,6 +449,10 @@ fn chunk_and_explosion_translation_1_21_4_to_26_3() {
             &chunk_payload,
         )
         .unwrap();
+        if v == Version::V26_4 {
+            assert_eq!(act, PacketAction::Pass);
+            continue;
+        }
         let PacketAction::Rewrite { payload, .. } = act else {
             panic!("expected chunk rewrite for {v:?}");
         };
