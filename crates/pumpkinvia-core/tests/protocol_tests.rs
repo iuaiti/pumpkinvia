@@ -28,6 +28,7 @@ fn version_protocols_and_packet_tables() {
         (Version::V26_1, 775),
         (Version::V26_2, 776),
         (Version::V26_3, 777),
+        (Version::V26_4, 778),
     ];
     for (v, proto) in expected {
         assert_eq!(v.protocol(), proto);
@@ -38,7 +39,7 @@ fn version_protocols_and_packet_tables() {
         assert!(mappings::remap_sb_config(sb_config::FINISH_CONFIGURATION, v).is_some());
     }
     assert_eq!(Version::from_protocol(768), None);
-    assert_eq!(Version::from_protocol(778), None);
+    assert_eq!(Version::from_protocol(779), None);
 }
 
 #[test]
@@ -1073,6 +1074,18 @@ fn self_player_login_and_metadata_all_versions() {
     for v in Version::ALL {
         let reg = ConnRegistry::new();
         let cid = 700 + v.index() as u64;
+        if v == Version::V26_4 {
+            assert_eq!(
+                translate_play_clientbound(&reg, cid, v, cb_play::LOGIN, &login_payload).unwrap(),
+                PacketAction::Pass
+            );
+            assert_eq!(
+                translate_play_clientbound(&reg, cid, v, cb_play::SET_ENTITY_DATA, &md_payload)
+                    .unwrap(),
+                PacketAction::Pass
+            );
+            continue;
+        }
         assert!(matches!(
             translate_play_clientbound(&reg, cid, v, cb_play::LOGIN, &login_payload).unwrap(),
             PacketAction::Rewrite { .. }
@@ -1316,6 +1329,10 @@ fn realistic_24_section_chunk_all_versions_and_throughput() {
         let act =
             translate_play_clientbound(&reg, cid, v, cb_play::LEVEL_CHUNK_WITH_LIGHT, &payload)
                 .unwrap();
+        if v == Version::V26_4 {
+            assert_eq!(act, PacketAction::Pass);
+            continue;
+        }
         let PacketAction::Rewrite {
             payload: out,
             extras,
@@ -2035,6 +2052,162 @@ fn config_test_environment_test_instance_and_potion_tags() {
             ids.push(r.read_varint().unwrap());
         }
         assert_eq!(ids, vec![0, 4, 45]);
+        assert_eq!(r.remaining(), 0);
+    }
+}
+
+#[test]
+fn v26_4_passthrough_and_set_game_rule_26_4_1() {
+    let reg = ConnRegistry::new();
+
+    // Login keeps session_id, options byte, and CApplyOptions for 26.4 on 26.4.1 host
+    let mut lw = BufWriter::new();
+    lw.write_bytes(&[1u8; 16]);
+    lw.write_string("Steve");
+    lw.write_varint(0);
+    lw.write_bytes(&[2u8; 16]);
+    lw.write_u8(3);
+    assert_eq!(
+        translate_preplay_clientbound(
+            &reg,
+            920,
+            Version::V26_4,
+            PrePlayState::Login,
+            2,
+            lw.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Pass
+    );
+    assert_eq!(
+        translate_preplay_clientbound(&reg, 920, Version::V26_4, PrePlayState::Login, 6, &[1])
+            .unwrap(),
+        PacketAction::Pass
+    );
+
+    // Config passes through unchanged (including registries removed in <= 26.3)
+    let mut rw = BufWriter::new();
+    rw.write_string("minecraft:block_sound_set");
+    rw.write_varint(0);
+    assert_eq!(
+        translate_preplay_clientbound(
+            &reg,
+            920,
+            Version::V26_4,
+            PrePlayState::Config,
+            cb_config::REGISTRY_DATA,
+            rw.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Pass
+    );
+    assert_eq!(
+        translate_preplay_serverbound(
+            &reg,
+            920,
+            Version::V26_4,
+            PrePlayState::Config,
+            sb_config::FINISH_CONFIGURATION,
+            &[],
+        )
+        .unwrap(),
+        PacketAction::Pass
+    );
+
+    // Identity mappings and bounds checks for 26.4
+    assert_eq!(mappings::remap_block_state(1234, Version::V26_4), 1234);
+    let bs_table = mappings::block_state_table(Version::V26_4);
+    assert_eq!(bs_table.len(), usize::from(BLOCK_STATE_COUNTS[9]));
+    assert_eq!(bs_table[1234], 1234);
+    assert_eq!(
+        mappings::remap_name("sounds", "minecraft:entity.nautilus.ambient", Version::V26_4),
+        Some("minecraft:entity.nautilus.ambient".to_owned())
+    );
+    assert_eq!(
+        mappings::remap_cb_play(cb_play::LOGIN, Version::V26_4),
+        Some(cb_play::LOGIN)
+    );
+    assert_eq!(mappings::remap_cb_play(145, Version::V26_4), None);
+    assert_eq!(mappings::remap_sb_play(69, Version::V26_4), None);
+    assert_eq!(mappings::remap_cb_config(22, Version::V26_4), None);
+    assert_eq!(mappings::remap_sb_config(10, Version::V26_4), None);
+
+    // PLAYER_ACTION status 7 is NOT shifted for 26.4, while 26.3 shifts it to 8
+    let mut pa = BufWriter::new();
+    pa.write_varint(7);
+    pa.write_i64(0);
+    pa.write_u8(0);
+    pa.write_varint(0);
+    assert_eq!(
+        translate_play_serverbound(
+            &reg,
+            920,
+            Version::V26_4,
+            sb_play::PLAYER_ACTION,
+            pa.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Pass
+    );
+    let PacketAction::Rewrite { payload: pa263, .. } = translate_play_serverbound(
+        &reg,
+        921,
+        Version::V26_3,
+        sb_play::PLAYER_ACTION,
+        pa.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite for 26.3 PLAYER_ACTION");
+    };
+    assert_eq!(BufReader::new(&pa263).read_varint().unwrap(), 8);
+
+    // SET_GAME_RULE translates (String, String) -> (VarInt id, String) across 26.1..=26.4
+    let mut gr = BufWriter::new();
+    let entries = [
+        ("command_blocks_work", "true"),
+        ("minecraft:command_block_output", "false"),
+        ("spawner_blocks_work", "true"),
+        ("minecraft:spawn_mobs", "false"),
+        ("unknown_rule", "1"),
+        ("water_source_conversion", "true"),
+    ];
+    gr.write_varint(entries.len() as i32);
+    for (k, val) in entries {
+        gr.write_string(k);
+        gr.write_string(val);
+    }
+
+    for (v, client_id) in [
+        (Version::V26_1, 57),
+        (Version::V26_2, 57),
+        (Version::V26_3, sb_play::SET_GAME_RULE),
+        (Version::V26_4, sb_play::SET_GAME_RULE),
+    ] {
+        let act = translate_play_serverbound(&reg, 922, v, client_id, gr.as_slice()).unwrap();
+        let PacketAction::Rewrite {
+            packet_id, payload, ..
+        } = act
+        else {
+            panic!("expected Rewrite for {v:?} SET_GAME_RULE");
+        };
+        assert_eq!(packet_id, sb_play::SET_GAME_RULE);
+        let mut r = BufReader::new(&payload);
+        assert_eq!(r.read_varint().unwrap(), 5);
+        let mut decoded = Vec::new();
+        for _ in 0..5 {
+            decoded.push((r.read_varint().unwrap(), r.read_string().unwrap()));
+        }
+        assert_eq!(
+            decoded,
+            vec![
+                (5, "true".to_owned()),
+                (6, "false".to_owned()),
+                (46, "true".to_owned()),
+                (47, "false".to_owned()),
+                (58, "true".to_owned()),
+            ]
+        );
         assert_eq!(r.remaining(), 0);
     }
 }

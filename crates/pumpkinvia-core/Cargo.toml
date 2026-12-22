@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 authors = ["iuaititi"]
 license = "GPL-3.0-only"
-description = "Protocol translation engine and mapping tables for PumpkinVia (1.21.4 - 26.3 -> 26.4)"
+description = "Protocol translation engine and mapping tables for PumpkinVia (1.21.4 - 26.4 -> 26.4.1)"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

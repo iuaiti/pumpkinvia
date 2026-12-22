@@ -28,6 +28,7 @@ const fn map_version(version: JavaMinecraftVersion) -> Option<Version> {
         JavaMinecraftVersion::V261 => Some(Version::V26_1),
         JavaMinecraftVersion::V262 => Some(Version::V26_2),
         JavaMinecraftVersion::V263 => Some(Version::V26_3),
+        JavaMinecraftVersion::V264 => Some(Version::V26_4),
         _ => None,
     }
 }
@@ -310,7 +311,7 @@ impl Plugin for PumpkinVia {
             name: "pumpkinvia".to_owned(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             authors: vec!["iuaititi".to_owned()],
-            description: "In-process Minecraft Java Edition multiversion (1.21.4 - 26.3) plugin for Pumpkin 26.4".to_owned(),
+            description: "In-process Minecraft Java Edition multiversion (1.21.4 - 26.4) plugin for Pumpkin 26.4.1".to_owned(),
             dependencies: Vec::new(),
             permissions: Vec::new(),
         }
@@ -327,6 +328,7 @@ impl Plugin for PumpkinVia {
             JavaMinecraftVersion::V261,
             JavaMinecraftVersion::V262,
             JavaMinecraftVersion::V263,
+            JavaMinecraftVersion::V264,
         ]);
 
         context.register_event_handler::<JavaConnectionPacketReceivedEvent, _>(
@@ -355,7 +357,7 @@ impl Plugin for PumpkinVia {
             false,
         );
 
-        tracing::info!("PumpkinVia loaded: supporting Java 1.21.4 - 26.3 on Pumpkin 26.4");
+        tracing::info!("PumpkinVia loaded: supporting Java 1.21.4 - 26.4 on Pumpkin 26.4.1");
         Ok(())
     }
 

@@ -18,6 +18,10 @@ pub fn translate_clientbound(
     conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let target = conn.version;
+    // 26.4 and 26.4.1 share identical clientbound play packets and registries.
+    if target >= Version::V26_4 {
+        return Ok(PacketAction::Pass);
+    }
 
     // Special packet whose target packet ID is `EXPLODE` rather than mapped `ADD_ENTITY_MOTION`
     if packet_id == cb_play::ADD_ENTITY_MOTION {

@@ -9,6 +9,10 @@ pub fn translate_clientbound(
     payload: &[u8],
     target: Version,
 ) -> Result<PacketAction, CodecError> {
+    // 26.4 shares the 26.4.1 login layout (including session_id, options byte, and CApplyOptions).
+    if target >= Version::V26_4 {
+        return Ok(PacketAction::Pass);
+    }
     if packet_id == CB_APPLY_OPTIONS {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
     }

@@ -13,10 +13,11 @@ pub enum Version {
     V26_1 = 6,
     V26_2 = 7,
     V26_3 = 8,
+    V26_4 = 9,
 }
 
 impl Version {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::V1_21_4,
         Self::V1_21_5,
         Self::V1_21_6,
@@ -26,6 +27,7 @@ impl Version {
         Self::V26_1,
         Self::V26_2,
         Self::V26_3,
+        Self::V26_4,
     ];
 
     #[must_use]
@@ -45,6 +47,7 @@ impl Version {
             Self::V26_1 => 775,
             Self::V26_2 => 776,
             Self::V26_3 => 777,
+            Self::V26_4 => 778,
         }
     }
 
@@ -60,6 +63,7 @@ impl Version {
             775 => Some(Self::V26_1),
             776 => Some(Self::V26_2),
             777 => Some(Self::V26_3),
+            778 => Some(Self::V26_4),
             _ => None,
         }
     }

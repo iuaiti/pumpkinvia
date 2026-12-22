@@ -12,6 +12,9 @@ pub fn translate_clientbound(
     conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let target = conn.version;
+    if target >= Version::V26_4 {
+        return Ok(PacketAction::Pass);
+    }
     let Some(mapped_id) = mappings::remap_cb_config(packet_id, target) else {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
     };
@@ -52,6 +55,9 @@ pub fn translate_serverbound(
     payload: &[u8],
     from: Version,
 ) -> Result<PacketAction, CodecError> {
+    if from >= Version::V26_4 {
+        return Ok(PacketAction::Pass);
+    }
     let Some(mapped_id) = mappings::remap_sb_config(packet_id, from) else {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
     };

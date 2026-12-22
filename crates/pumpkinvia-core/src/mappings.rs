@@ -6,7 +6,10 @@ use crate::generated::names::{
     ATTRIBUTES_NAME_DIFFS, BLOCKS_NAME_DIFFS, ENTITIES_NAME_DIFFS, ITEMS_NAME_DIFFS,
     PARTICLES_NAME_DIFFS, SOUNDS_NAME_DIFFS,
 };
-use crate::generated::packets::{CB_CONFIG_REMAP, CB_PLAY_REMAP, SB_CONFIG_REMAP, SB_PLAY_REMAP};
+use crate::generated::packets::{
+    CB_CONFIG_REMAP, CB_PLAY_REMAP, HOST_CB_CONFIG_COUNT, HOST_CB_PLAY_COUNT,
+    HOST_SB_CONFIG_COUNT, HOST_SB_PLAY_COUNT, SB_CONFIG_REMAP, SB_PLAY_REMAP,
+};
 use crate::state::Version;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +63,7 @@ impl HopKey {
 }
 
 static HOP_INDEX: OnceLock<[[Option<&'static HopMap>; HOP_KEY_COUNT]; 9]> = OnceLock::new();
-static BLOCKSTATE_TABLES: [OnceLock<Box<[u16]>>; 9] = [const { OnceLock::new() }; 9];
+static BLOCKSTATE_TABLES: [OnceLock<Box<[u16]>>; 10] = [const { OnceLock::new() }; 10];
 
 #[inline]
 fn hop_index() -> &'static [[Option<&'static HopMap>; HOP_KEY_COUNT]; 9] {
@@ -181,6 +184,9 @@ pub fn block_state_table(target: Version) -> &'static [u16] {
 pub fn remap_block_state(id: i32, target: Version) -> i32 {
     if id < 0 {
         return 0;
+    }
+    if target >= Version::V26_4 {
+        return id;
     }
     block_state_table(target)
         .get(id as usize)
@@ -355,6 +361,11 @@ pub fn remap_sound_name(name: &str, target: Version) -> String {
 
 #[must_use]
 pub fn remap_cb_play(host_id: i32, target: Version) -> Option<i32> {
+    if target >= Version::V26_4 {
+        return (0..HOST_CB_PLAY_COUNT as i32)
+            .contains(&host_id)
+            .then_some(host_id);
+    }
     let row = CB_PLAY_REMAP[target.index()];
     let id = *row.get(usize::try_from(host_id).ok()?)?;
     (id >= 0).then_some(i32::from(id))
@@ -362,6 +373,11 @@ pub fn remap_cb_play(host_id: i32, target: Version) -> Option<i32> {
 
 #[must_use]
 pub fn remap_sb_play(client_id: i32, from: Version) -> Option<i32> {
+    if from >= Version::V26_4 {
+        return (0..HOST_SB_PLAY_COUNT as i32)
+            .contains(&client_id)
+            .then_some(client_id);
+    }
     let row = SB_PLAY_REMAP[from.index()];
     let id = *row.get(usize::try_from(client_id).ok()?)?;
     (id >= 0).then_some(i32::from(id))
@@ -369,6 +385,11 @@ pub fn remap_sb_play(client_id: i32, from: Version) -> Option<i32> {
 
 #[must_use]
 pub fn remap_cb_config(host_id: i32, target: Version) -> Option<i32> {
+    if target >= Version::V26_4 {
+        return (0..HOST_CB_CONFIG_COUNT as i32)
+            .contains(&host_id)
+            .then_some(host_id);
+    }
     let row = CB_CONFIG_REMAP[target.index()];
     let id = *row.get(usize::try_from(host_id).ok()?)?;
     (id >= 0).then_some(i32::from(id))
@@ -376,6 +397,11 @@ pub fn remap_cb_config(host_id: i32, target: Version) -> Option<i32> {
 
 #[must_use]
 pub fn remap_sb_config(client_id: i32, from: Version) -> Option<i32> {
+    if from >= Version::V26_4 {
+        return (0..HOST_SB_CONFIG_COUNT as i32)
+            .contains(&client_id)
+            .then_some(client_id);
+    }
     let row = SB_CONFIG_REMAP[from.index()];
     let id = *row.get(usize::try_from(client_id).ok()?)?;
     (id >= 0).then_some(i32::from(id))

@@ -4,12 +4,83 @@ use crate::items;
 use crate::mappings;
 use crate::state::{ConnState, PacketAction, Version};
 
+/// Vanilla 26.4.1 `game_rule` registry order (`id` = slice index).
+/// Derived from ViaVersion `GameRules26_4_1` / Pumpkin 26.4.1 `GameRule::all()`.
+const GAME_RULES_26_4_1: [&str; 59] = [
+    "advance_time",
+    "advance_weather",
+    "allow_entering_nether_using_portals",
+    "block_drops",
+    "block_explosion_drop_decay",
+    "command_blocks_work",
+    "command_block_output",
+    "drowning_damage",
+    "elytra_movement_check",
+    "ender_pearls_vanish_on_death",
+    "entity_drops",
+    "fall_damage",
+    "fire_damage",
+    "fire_spread_radius_around_player",
+    "forgive_dead_players",
+    "freeze_damage",
+    "global_sound_events",
+    "immediate_respawn",
+    "keep_inventory",
+    "lava_source_conversion",
+    "limited_crafting",
+    "locator_bar",
+    "log_admin_commands",
+    "max_block_modifications",
+    "max_command_forks",
+    "max_command_sequence_length",
+    "max_entity_cramming",
+    "max_minecart_speed",
+    "max_snow_accumulation_height",
+    "mob_drops",
+    "mob_explosion_drop_decay",
+    "mob_griefing",
+    "natural_health_regeneration",
+    "player_movement_check",
+    "players_nether_portal_creative_delay",
+    "players_nether_portal_default_delay",
+    "players_sleeping_percentage",
+    "projectiles_can_break_blocks",
+    "pvp",
+    "raids",
+    "random_tick_speed",
+    "reduced_debug_info",
+    "respawn_radius",
+    "send_command_feedback",
+    "show_advancement_messages",
+    "show_death_messages",
+    "spawner_blocks_work",
+    "spawn_mobs",
+    "spawn_monsters",
+    "spawn_patrols",
+    "spawn_phantoms",
+    "spawn_wandering_traders",
+    "spawn_wardens",
+    "spectators_generate_chunks",
+    "spread_vines",
+    "tnt_explodes",
+    "tnt_explosion_drop_decay",
+    "universal_anger",
+    "water_source_conversion",
+];
+
 pub fn translate_serverbound(
     packet_id: i32,
     payload: &[u8],
     conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let from = conn.version;
+    if from >= Version::V26_4 {
+        return if packet_id == sb_play::SET_GAME_RULE {
+            translate_set_game_rule(packet_id, payload)
+        } else {
+            Ok(PacketAction::Pass)
+        };
+    }
     let Some(target_id) = mappings::remap_sb_play(packet_id, from) else {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
     };
@@ -59,6 +130,7 @@ pub fn translate_serverbound(
         }
         sb_play::CONTAINER_CLICK => translate_container_click(target_id, payload, from),
         sb_play::SET_CREATIVE_MODE_SLOT => translate_creative_slot(target_id, payload, from),
+        sb_play::SET_GAME_RULE => translate_set_game_rule(target_id, payload),
         sb_play::DEBUG_SUBSCRIPTION_REQUEST => {
             translate_debug_subscription(packet_id, target_id, payload, from)
         }
@@ -250,7 +322,7 @@ fn translate_player_action(
     if from <= Version::V26_2 && status >= 1 {
         status += 1; // ChangeDestroyDirection inserted at 1 in 26.3
     }
-    if status >= 7 {
+    if from <= Version::V26_3 && status >= 7 {
         status += 1; // CancelUseItem inserted at 7 in 26.4
     }
     let mut w = BufWriter::with_capacity(payload.len() + 1);
@@ -379,6 +451,31 @@ fn translate_creative_slot(
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_i16(r.read_i16()?);
     items::translate_creative_slot_o2n(&mut r, &mut w, from)?;
+    Ok(PacketAction::Rewrite {
+        packet_id: target_id,
+        payload: w.into_vec(),
+        extras: Vec::new(),
+    })
+}
+
+fn translate_set_game_rule(target_id: i32, payload: &[u8]) -> Result<PacketAction, CodecError> {
+    let mut r = BufReader::new(payload);
+    let count = r.read_varint_len("set_game_rule")?;
+    let mut entries = BufWriter::with_capacity(payload.len());
+    let mut mapped_count: i32 = 0;
+    for _ in 0..count {
+        let key = r.read_string()?;
+        let value = r.read_string()?;
+        let bare = key.strip_prefix("minecraft:").unwrap_or(&key);
+        if let Some(id) = GAME_RULES_26_4_1.iter().position(|&rule| rule == bare) {
+            entries.write_varint(id as i32);
+            entries.write_string(&value);
+            mapped_count = mapped_count.saturating_add(1);
+        }
+    }
+    let mut w = BufWriter::with_capacity(entries.as_slice().len() + 5);
+    w.write_varint(mapped_count);
+    w.write_bytes(entries.as_slice());
     Ok(PacketAction::Rewrite {
         packet_id: target_id,
         payload: w.into_vec(),

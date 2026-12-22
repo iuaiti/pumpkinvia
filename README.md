@@ -1,9 +1,9 @@
 # PumpkinVia
 
-In-process Java Edition multiversion plugin for **Pumpkin 26.4** (protocol `778`), built against `pumpkin-plugin-api` (`0.3.0+26.4-26.70`).
+In-process Java Edition multiversion plugin for **Pumpkin 26.4.1** (protocol `779`), built against `pumpkin-plugin-api` (`0.3.0+26.4.1-26.70`, git rev `b8198bc` until published on crates.io).
 
 > [!WARNING]
-> **Beta Release:** PumpkinVia is currently in early **beta** and under active development. Protocol translation (`1.21.4`–`26.3` → Pumpkin `26.4`) may still contain bugs, chunk/rendering glitches, intermittent lag, or proxy/compatibility issues, and upstream Pumpkin `26.4` is also changing rapidly. **Back up your worlds and test thoroughly before using on a live server.**
+> **Beta Release:** PumpkinVia is currently in early **beta** and under active development. Protocol translation (`1.21.4`–`26.4` → Pumpkin `26.4.1`) may still contain bugs, chunk/rendering glitches, intermittent lag, or proxy/compatibility issues, and upstream Pumpkin `26.4.1` is also changing rapidly. **Back up your worlds and test thoroughly before using on a live server.**
 
 No external proxy is required: PumpkinVia registers older protocol versions directly with Pumpkin via `Context::register_java_versions` and translates Login, Configuration, and Play packets inside the server process.
 
@@ -20,7 +20,8 @@ No external proxy is required: PumpkinVia registers older protocol versions dire
 | `26.1` | `775` | Translated |
 | `26.2` | `776` | Translated |
 | `26.3` | `777` | Translated |
-| `26.4` | `778` | Native (zero translation overhead) |
+| `26.4` | `778` | Translated |
+| `26.4.1` | `779` | Native (zero translation overhead) |
 
 `1.21`–`1.21.3` are intentionally excluded.
 
@@ -30,11 +31,10 @@ Download `pumpkinvia.wasm` from the latest **[GitHub Releases](https://github.co
 
 - **WebAssembly component (`wasm32-wasip3`)**: `pumpkinvia.wasm` (sandboxed via Wasmtime, supports unload/reload).
 
-## Known Upstream Pumpkin 26.4 Limitation (Encryption)
+## Version Compatibility & Encryption Notes
 
-In Pumpkin `26.4` master, `PendingConnection::send_packet_now` and `handle_login_packet` always encode `CEncryptionRequest` and decode `SEncryptionResponse` using `CURRENT_MC_VERSION = V_26_4` (X25519 key exchange without RSA `verify_token`), even when `send_encryption_request` constructs an RSA request for `< 26.4`.
-
-Until upstream Pumpkin fixes that login encryption mismatch, set `encryption = false` in Pumpkin's configuration when accepting `< 26.4` clients.
+- Because Pumpkin `26.4.1` added `v-26-4-1` to `enum java-minecraft-version` in `pumpkin:plugin@0.2.1`, builds targeting **Pumpkin `26.4.1`** require Pumpkin `26.4.1` (`0.3.0+26.4.1-26.70`). For older **Pumpkin `26.4`** servers, use release `v0.1.0-beta.1`.
+- Pumpkin `26.4.1` (`nightly` / PR #5079) now encodes RSA login requests and decodes responses using the `26.3` layout for `< 26.4` clients, and passes each client's own protocol version into the `26.4+` key exchange. Older Pumpkin `26.4` builds still require `encryption = false` when accepting `< 26.4` clients.
 
 ## Building & Testing
 

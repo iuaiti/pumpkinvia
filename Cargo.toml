@@ -8,13 +8,13 @@ version = "0.1.0"
 edition = "2024"
 authors = ["iuaititi"]
 license = "GPL-3.0-only"
-description = "In-process Minecraft Java Edition multiversion (1.21.4 - 26.3) plugin for Pumpkin 26.4"
+description = "In-process Minecraft Java Edition multiversion (1.21.4 - 26.4) plugin for Pumpkin 26.4.1"
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-pumpkin-plugin-api = "0.3.0"
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "b8198bc7e32d287be811d7fce8db04f21c05d86d" }
 pumpkinvia-core = { path = "crates/pumpkinvia-core" }
 tracing = "0.1"
 
