@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/pumpkinvia-core"]
+members = [".", "crates/pumpkinvia-core", "crates/pumpkinvia-xlate"]
 
 [package]
 name = "pumpkinvia"

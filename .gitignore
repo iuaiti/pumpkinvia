@@ -3,4 +3,5 @@
 /.scratch
 /pumpkinvia-research.md
 tools/__pycache__/
+tools/schema-check/node_modules/
 *.pyc

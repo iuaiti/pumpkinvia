@@ -11,8 +11,10 @@ use pumpkin_plugin_api::{
     register_plugin,
 };
 use pumpkinvia_core::{
-    ConnRegistry, PacketAction, PrePlayState, Version, translate_play_clientbound,
-    translate_play_serverbound, translate_preplay_clientbound, translate_preplay_serverbound,
+    CodecError, ConnRegistry, FaultAnnouncement, PacketAction, PacketBound, PacketState,
+    PrePlayState, Version, packet_name, translate_play_clientbound_tracked,
+    translate_play_serverbound_tracked, translate_preplay_clientbound_tracked,
+    translate_preplay_serverbound_tracked,
 };
 
 static REGISTRY: LazyLock<ConnRegistry> = LazyLock::new(ConnRegistry::new);
@@ -38,6 +40,54 @@ const fn map_preplay_state(state: JavaConnectionState) -> Option<PrePlayState> {
         JavaConnectionState::Login => Some(PrePlayState::Login),
         JavaConnectionState::Config => Some(PrePlayState::Config),
         _ => None,
+    }
+}
+
+const fn preplay_packet_state(state: PrePlayState) -> PacketState {
+    match state {
+        PrePlayState::Login => PacketState::Login,
+        PrePlayState::Config => PacketState::Config,
+    }
+}
+
+fn log_fault(
+    conn_id: u64,
+    version: Version,
+    state: PacketState,
+    bound: PacketBound,
+    packet_id: i32,
+    announcement: FaultAnnouncement,
+    err: &CodecError,
+) {
+    let name = packet_name(version, state, bound, packet_id);
+    match announcement {
+        FaultAnnouncement::Announce { occurrence } => {
+            tracing::warn!(
+                conn_id,
+                ?version,
+                state = state.as_str(),
+                bound = bound.as_str(),
+                packet_id,
+                packet = name,
+                occurrence,
+                error = %err,
+                "PumpkinVia packet translation failed"
+            );
+        }
+        FaultAnnouncement::SuppressedNotice { occurrence } => {
+            tracing::warn!(
+                conn_id,
+                ?version,
+                state = state.as_str(),
+                bound = bound.as_str(),
+                packet_id,
+                packet = name,
+                occurrence,
+                error = %err,
+                "PumpkinVia suppressing further live warnings for this fault (will summarize on leave)"
+            );
+        }
+        FaultAnnouncement::Suppressed | FaultAnnouncement::None => {}
     }
 }
 
@@ -119,14 +169,15 @@ impl EventHandler<JavaConnectionPacketReceivedEvent> for PrePlayInboundHandler {
             return;
         };
 
-        match translate_preplay_serverbound(
+        let (result, announcement) = translate_preplay_serverbound_tracked(
             &REGISTRY,
             ev.connection_id,
             version,
             state,
             ev.packet_id,
             &ev.raw_payload,
-        ) {
+        );
+        match result {
             Ok(action) => {
                 if apply_inbound(
                     action,
@@ -137,15 +188,15 @@ impl EventHandler<JavaConnectionPacketReceivedEvent> for PrePlayInboundHandler {
                     let _ = event.set(ev);
                 }
             }
-            Err(err) => {
-                tracing::warn!(
-                    conn_id = ev.connection_id,
-                    ?version,
-                    packet_id = ev.packet_id,
-                    error = %err,
-                    "PumpkinVia pre-play inbound translation failed"
-                );
-            }
+            Err(err) => log_fault(
+                ev.connection_id,
+                version,
+                preplay_packet_state(state),
+                PacketBound::Serverbound,
+                ev.packet_id,
+                announcement,
+                &err,
+            ),
         }
     }
 }
@@ -167,14 +218,15 @@ impl EventHandler<JavaConnectionPacketSentEvent> for PrePlayOutboundHandler {
             return;
         };
 
-        match translate_preplay_clientbound(
+        let (result, announcement) = translate_preplay_clientbound_tracked(
             &REGISTRY,
             ev.connection_id,
             version,
             state,
             ev.packet_id,
             &ev.raw_payload,
-        ) {
+        );
+        match result {
             Ok(action) => {
                 if apply_outbound(
                     action,
@@ -186,15 +238,15 @@ impl EventHandler<JavaConnectionPacketSentEvent> for PrePlayOutboundHandler {
                     let _ = event.set(ev);
                 }
             }
-            Err(err) => {
-                tracing::warn!(
-                    conn_id = ev.connection_id,
-                    ?version,
-                    packet_id = ev.packet_id,
-                    error = %err,
-                    "PumpkinVia pre-play outbound translation failed"
-                );
-            }
+            Err(err) => log_fault(
+                ev.connection_id,
+                version,
+                preplay_packet_state(state),
+                PacketBound::Clientbound,
+                ev.packet_id,
+                announcement,
+                &err,
+            ),
         }
     }
 }
@@ -217,8 +269,14 @@ impl EventHandler<PacketReceivedEvent> for PlayInboundHandler {
         };
         let conn_id = java.get_connection_id();
 
-        match translate_play_serverbound(&REGISTRY, conn_id, version, ev.packet_id, &ev.raw_payload)
-        {
+        let (result, announcement) = translate_play_serverbound_tracked(
+            &REGISTRY,
+            conn_id,
+            version,
+            ev.packet_id,
+            &ev.raw_payload,
+        );
+        match result {
             Ok(action) => {
                 if apply_inbound(
                     action,
@@ -229,15 +287,15 @@ impl EventHandler<PacketReceivedEvent> for PlayInboundHandler {
                     let _ = event.set(ev);
                 }
             }
-            Err(err) => {
-                tracing::warn!(
-                    conn_id,
-                    ?version,
-                    packet_id = ev.packet_id,
-                    error = %err,
-                    "PumpkinVia play inbound translation failed"
-                );
-            }
+            Err(err) => log_fault(
+                conn_id,
+                version,
+                PacketState::Play,
+                PacketBound::Serverbound,
+                ev.packet_id,
+                announcement,
+                &err,
+            ),
         }
     }
 }
@@ -260,8 +318,14 @@ impl EventHandler<PacketSentEvent> for PlayOutboundHandler {
         };
         let conn_id = java.get_connection_id();
 
-        match translate_play_clientbound(&REGISTRY, conn_id, version, ev.packet_id, &ev.raw_payload)
-        {
+        let (result, announcement) = translate_play_clientbound_tracked(
+            &REGISTRY,
+            conn_id,
+            version,
+            ev.packet_id,
+            &ev.raw_payload,
+        );
+        match result {
             Ok(action) => {
                 if apply_outbound(
                     action,
@@ -273,15 +337,15 @@ impl EventHandler<PacketSentEvent> for PlayOutboundHandler {
                     let _ = event.set(ev);
                 }
             }
-            Err(err) => {
-                tracing::warn!(
-                    conn_id,
-                    ?version,
-                    packet_id = ev.packet_id,
-                    error = %err,
-                    "PumpkinVia play outbound translation failed"
-                );
-            }
+            Err(err) => log_fault(
+                conn_id,
+                version,
+                PacketState::Play,
+                PacketBound::Clientbound,
+                ev.packet_id,
+                announcement,
+                &err,
+            ),
         }
     }
 }
@@ -293,8 +357,14 @@ impl EventHandler<PlayerLeaveEvent> for PlayerLeaveCleanup {
         let Ok(ev) = event.get() else {
             return;
         };
-        if let Some(java) = ev.player.as_java() {
-            REGISTRY.remove(java.get_connection_id());
+        if let Some(java) = ev.player.as_java()
+            && let Some(summary) = REGISTRY.remove_with_summary(java.get_connection_id())
+        {
+            if summary.has_faults() {
+                tracing::warn!(%summary, "PumpkinVia session summary (with faults)");
+            } else if summary.total_packets() > 0 {
+                tracing::info!(%summary, "PumpkinVia session summary");
+            }
         }
     }
 }

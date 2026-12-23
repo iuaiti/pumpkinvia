@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use crate::diag::{ConnDiag, ConnSummary};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Version {
@@ -133,6 +135,7 @@ pub struct ConnState {
     pub saddled_entities: HashSet<i32>,
     pub sent_mod_list: bool,
     pub last_seen: u64,
+    pub diag: ConnDiag,
 }
 
 impl ConnState {
@@ -158,6 +161,7 @@ impl ConnState {
             saddled_entities: HashSet::new(),
             sent_mod_list: false,
             last_seen: 0,
+            diag: ConnDiag::new(),
         }
     }
 
@@ -225,6 +229,30 @@ impl ConnRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.1.remove(&conn_id);
+    }
+
+    #[must_use]
+    pub fn remove_with_summary(&self, conn_id: u64) -> Option<ConnSummary> {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .1
+            .remove(&conn_id)
+            .map(|state| state.diag.summary(conn_id, state.version))
+    }
+
+    #[must_use]
+    pub fn snapshot_summary(&self, conn_id: u64) -> Option<ConnSummary> {
+        let guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .1
+            .get(&conn_id)
+            .map(|state| state.diag.summary(conn_id, state.version))
     }
 
     pub fn clear(&self) {

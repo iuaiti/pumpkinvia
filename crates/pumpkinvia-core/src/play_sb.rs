@@ -68,6 +68,17 @@ const GAME_RULES_26_4_1: [&str; 59] = [
     "water_source_conversion",
 ];
 
+/// Vanilla 26.4.1 `ServerboundSetGameRulePacket` entry cap (`ByteBufCodecs.list(256)`).
+const MAX_GAME_RULE_ENTRIES: usize = 256;
+/// Vanilla 26.4.1 `ServerboundSetGameRulePacket` value length cap in UTF-16 code units.
+const MAX_GAME_RULE_VALUE_UTF16: usize = 64;
+/// Vanilla `minecraft:mod_list` caps (26.4.1 tightened mod/property identifiers from 32767).
+const MAX_MOD_LIST_MODS: usize = 8192;
+const MAX_MOD_LIST_PROPS: usize = 32;
+const MAX_MOD_ID_UTF16: usize = 256;
+const MAX_MOD_PROP_ID_UTF16: usize = 64;
+const MAX_MOD_PROP_VAL_UTF16: usize = 128;
+
 pub fn translate_serverbound(
     packet_id: i32,
     payload: &[u8],
@@ -75,10 +86,12 @@ pub fn translate_serverbound(
 ) -> Result<PacketAction, CodecError> {
     let from = conn.version;
     if from >= Version::V26_4 {
-        return if packet_id == sb_play::SET_GAME_RULE {
-            translate_set_game_rule(packet_id, payload)
-        } else {
-            Ok(PacketAction::Pass)
+        return match packet_id {
+            sb_play::SET_GAME_RULE => translate_set_game_rule(packet_id, payload),
+            sb_play::CUSTOM_PAYLOAD if mod_list_exceeds_26_4_1_caps(payload) => {
+                Ok(PacketAction::Cancel { extras: Vec::new() })
+            }
+            _ => Ok(PacketAction::Pass),
         };
     }
     let Some(target_id) = mappings::remap_sb_play(packet_id, from) else {
@@ -129,6 +142,9 @@ pub fn translate_serverbound(
             })
         }
         sb_play::CONTAINER_CLICK => translate_container_click(target_id, payload, from),
+        sb_play::CUSTOM_PAYLOAD if mod_list_exceeds_26_4_1_caps(payload) => {
+            Ok(PacketAction::Cancel { extras: Vec::new() })
+        }
         sb_play::SET_CREATIVE_MODE_SLOT => translate_creative_slot(target_id, payload, from),
         sb_play::SET_GAME_RULE => translate_set_game_rule(target_id, payload),
         sb_play::DEBUG_SUBSCRIPTION_REQUEST => {
@@ -458,24 +474,119 @@ fn translate_creative_slot(
     })
 }
 
+/// Resolves a game rule identifier as vanilla's `Identifier.parse` reads it
+/// (`minecraft:` and empty namespace `:` both resolve to `minecraft`), returning its
+/// 26.4.1 `minecraft:game_rule` registry ID.
+fn game_rule_id_26_4_1(key: &str) -> Option<i32> {
+    let bare = match key.split_once(':') {
+        Some(("", path)) | Some(("minecraft", path)) => path,
+        Some(_) => return None,
+        None => key,
+    };
+    GAME_RULES_26_4_1
+        .iter()
+        .position(|&rule| rule == bare)
+        .map(|id| id as i32)
+}
+
+/// Checks whether a serverbound `CUSTOM_PAYLOAD` packet carries a `minecraft:mod_list`
+/// payload whose mod or property identifier exceeds 26.4.1's tighter UTF-16 length caps
+/// (256 for mod identifiers, 64 for property identifiers).
+///
+/// Returns `true` only when the payload is a well-formed `mod_list` with an overlong
+/// identifier that would cause a 26.4.1 server to reject the packet and close the
+/// connection. Other channels and malformed payloads return `false` so they pass untouched.
+pub(crate) fn mod_list_exceeds_26_4_1_caps(payload: &[u8]) -> bool {
+    let mut r = BufReader::new(payload);
+    let Ok(channel) = r.read_string() else {
+        return false;
+    };
+    if !matches!(
+        channel.as_str(),
+        "minecraft:mod_list" | "mod_list" | ":mod_list"
+    ) {
+        return false;
+    }
+    let Ok(mods) = r.read_varint_len("mod_list_mods") else {
+        return false;
+    };
+    if mods > MAX_MOD_LIST_MODS {
+        return false;
+    }
+    for _ in 0..mods {
+        let Ok(mod_id) = r.read_string() else {
+            return false;
+        };
+        if mod_id.encode_utf16().count() > MAX_MOD_ID_UTF16 {
+            return true;
+        }
+        let Ok(props) = r.read_varint_len("mod_list_props") else {
+            return false;
+        };
+        if props > MAX_MOD_LIST_PROPS {
+            return false;
+        }
+        for _ in 0..props {
+            let Ok(prop_id) = r.read_string() else {
+                return false;
+            };
+            if prop_id.encode_utf16().count() > MAX_MOD_PROP_ID_UTF16 {
+                return true;
+            }
+            let Ok(prop_val) = r.read_string() else {
+                return false;
+            };
+            if prop_val.encode_utf16().count() > MAX_MOD_PROP_VAL_UTF16 {
+                return false;
+            }
+        }
+    }
+    false
+}
+
 fn translate_set_game_rule(target_id: i32, payload: &[u8]) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let count = r.read_varint_len("set_game_rule")?;
-    let mut entries = BufWriter::with_capacity(payload.len());
-    let mut mapped_count: i32 = 0;
+    // Each entry is two length-prefixed strings (at least 2 bytes per entry).
+    if count > r.remaining() / 2 {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let mut kept: Vec<(i32, String)> = Vec::with_capacity(count.min(MAX_GAME_RULE_ENTRIES));
     for _ in 0..count {
         let key = r.read_string()?;
         let value = r.read_string()?;
-        let bare = key.strip_prefix("minecraft:").unwrap_or(&key);
-        if let Some(id) = GAME_RULES_26_4_1.iter().position(|&rule| rule == bare) {
-            entries.write_varint(id as i32);
-            entries.write_string(&value);
-            mapped_count = mapped_count.saturating_add(1);
+        let Some(id) = game_rule_id_26_4_1(&key) else {
+            continue;
+        };
+        if value.encode_utf16().count() > MAX_GAME_RULE_VALUE_UTF16 {
+            continue;
+        }
+        kept.push((id, value));
+    }
+    if kept.is_empty() {
+        return Ok(PacketAction::Cancel { extras: Vec::new() });
+    }
+    if kept.len() > MAX_GAME_RULE_ENTRIES {
+        // Only 59 vanilla game rules exist; deduplicate last-write-wins so the packet fits
+        // within 26.4.1's 256-entry limit without requiring multi-packet inbound emission.
+        let mut latest: [Option<String>; GAME_RULES_26_4_1.len()] = std::array::from_fn(|_| None);
+        for (id, value) in kept.drain(..) {
+            if let Some(slot) = usize::try_from(id).ok().and_then(|idx| latest.get_mut(idx)) {
+                *slot = Some(value);
+            }
+        }
+        for (idx, value) in latest.into_iter().enumerate() {
+            if let Some(val) = value {
+                kept.push((idx as i32, val));
+            }
         }
     }
-    let mut w = BufWriter::with_capacity(entries.as_slice().len() + 5);
-    w.write_varint(mapped_count);
-    w.write_bytes(entries.as_slice());
+    let mut w = BufWriter::with_capacity(payload.len().min(4096) + 5);
+    w.write_varint(kept.len() as i32);
+    for (id, value) in &kept {
+        w.write_varint(*id);
+        w.write_string(value);
+    }
     Ok(PacketAction::Rewrite {
         packet_id: target_id,
         payload: w.into_vec(),

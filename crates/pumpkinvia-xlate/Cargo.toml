@@ -1,0 +1,18 @@
+[package]
+name = "pumpkinvia-xlate"
+version = "0.1.0"
+edition = "2024"
+authors = ["iuaititi"]
+license = "GPL-3.0-only"
+description = "Standalone framed packet translator CLI for testing PumpkinVia"
+
+[dependencies]
+pumpkinvia-core = { path = "../pumpkinvia-core" }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"

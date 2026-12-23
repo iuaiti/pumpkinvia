@@ -4,6 +4,9 @@ use pumpkinvia_core::codec::{
     BufReader, BufWriter, ceil_log2, convert_bitset_26_3_to_legacy, decode_block_pos,
     encode_block_pos, legacy_i16_to_vel, vel_to_legacy_i16,
 };
+use pumpkinvia_core::diag::{
+    ANNOUNCE_FAULTS, MAX_DROPS, MAX_EVENTS, MAX_MESSAGE, clip_message,
+};
 use pumpkinvia_core::generated::ids::{
     BED_STATE_MIN_26_4, BLOCK_STATE_COUNTS, arg_26_4, comp_26_4, entity_26_4,
 };
@@ -12,8 +15,10 @@ use pumpkinvia_core::items;
 use pumpkinvia_core::mappings;
 use pumpkinvia_core::nbt::{NbtTag, nbt_to_text_json, read_nameless, write_nameless};
 use pumpkinvia_core::{
-    ConnRegistry, PacketAction, PrePlayState, Version, translate_play_clientbound,
-    translate_play_serverbound, translate_preplay_clientbound, translate_preplay_serverbound,
+    ConnDiag, ConnRegistry, FaultAnnouncement, PacketAction, PacketBound, PacketState,
+    PrePlayState, Version, packet_name, translate_play_clientbound, translate_play_serverbound,
+    translate_preplay_clientbound, translate_preplay_clientbound_tracked,
+    translate_preplay_serverbound,
 };
 
 #[test]
@@ -2221,4 +2226,295 @@ fn v26_4_passthrough_and_set_game_rule_26_4_1() {
         );
         assert_eq!(r.remaining(), 0);
     }
+}
+
+fn build_mod_list_payload(channel: &str, mod_id: &str, prop_id: &str) -> Vec<u8> {
+    let mut w = BufWriter::new();
+    w.write_string(channel);
+    w.write_varint(1);
+    w.write_string(mod_id);
+    w.write_varint(1);
+    w.write_string(prop_id);
+    w.write_string("1.0");
+    w.into_vec()
+}
+
+#[test]
+fn s778_779_set_game_rule_edge_cases_and_mod_list() {
+    let reg = ConnRegistry::new();
+
+    // :rule empty namespace resolves to minecraft; foreign namespace & values > 64 UTF-16 units drop
+    let val_64_ascii = "a".repeat(64);
+    let val_65_ascii = "a".repeat(65);
+    let val_64_utf16_emoji = "😀".repeat(32); // 32 * 2 = 64 UTF-16 code units
+    let val_66_utf16_emoji = "😀".repeat(33); // 33 * 2 = 66 UTF-16 code units
+
+    let mut gr = BufWriter::new();
+    let entries = [
+        (":keep_inventory", val_64_ascii.as_str()),
+        ("minecraft:pvp", val_64_utf16_emoji.as_str()),
+        ("raids", val_65_ascii.as_str()),
+        ("mob_drops", val_66_utf16_emoji.as_str()),
+        ("mymod:keep_inventory", "true"),
+        ("minecraft:not_a_rule", "true"),
+    ];
+    gr.write_varint(entries.len() as i32);
+    for (k, val) in entries {
+        gr.write_string(k);
+        gr.write_string(val);
+    }
+    let PacketAction::Rewrite {
+        packet_id, payload, ..
+    } = translate_play_serverbound(
+        &reg,
+        930,
+        Version::V26_4,
+        sb_play::SET_GAME_RULE,
+        gr.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite for filtered SET_GAME_RULE");
+    };
+    assert_eq!(packet_id, sb_play::SET_GAME_RULE);
+    let mut r = BufReader::new(&payload);
+    assert_eq!(r.read_varint().unwrap(), 2);
+    assert_eq!(r.read_varint().unwrap(), 18); // keep_inventory
+    assert_eq!(r.read_string().unwrap(), val_64_ascii);
+    assert_eq!(r.read_varint().unwrap(), 38); // pvp
+    assert_eq!(r.read_string().unwrap(), val_64_utf16_emoji);
+    assert_eq!(r.remaining(), 0);
+
+    // All-invalid / empty SET_GAME_RULE is cancelled rather than sending 0 entries
+    let mut empty_gr = BufWriter::new();
+    empty_gr.write_varint(1);
+    empty_gr.write_string("mymod:keep_inventory");
+    empty_gr.write_string("true");
+    assert_eq!(
+        translate_play_serverbound(
+            &reg,
+            930,
+            Version::V26_4,
+            sb_play::SET_GAME_RULE,
+            empty_gr.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Cancel { extras: Vec::new() }
+    );
+
+    // >256 entries deduplicate last-write-wins so output fits 26.4.1's 256-entry cap
+    let mut big_gr = BufWriter::new();
+    big_gr.write_varint(300);
+    for i in 0..300 {
+        if i % 2 == 0 {
+            big_gr.write_string("keep_inventory");
+            big_gr.write_string(&format!("v{i}"));
+        } else {
+            big_gr.write_string(":pvp");
+            big_gr.write_string(&format!("p{i}"));
+        }
+    }
+    let PacketAction::Rewrite { payload, .. } = translate_play_serverbound(
+        &reg,
+        930,
+        Version::V26_4,
+        sb_play::SET_GAME_RULE,
+        big_gr.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite for deduplicated SET_GAME_RULE");
+    };
+    let mut br = BufReader::new(&payload);
+    assert_eq!(br.read_varint().unwrap(), 2);
+    assert_eq!(br.read_varint().unwrap(), 18);
+    assert_eq!(br.read_string().unwrap(), "v298");
+    assert_eq!(br.read_varint().unwrap(), 38);
+    assert_eq!(br.read_string().unwrap(), "p299");
+    assert_eq!(br.remaining(), 0);
+
+    // Impossible declared count fails cleanly instead of preallocating
+    let mut bogus_gr = BufWriter::new();
+    bogus_gr.write_varint(500);
+    assert!(
+        translate_play_serverbound(
+            &reg,
+            930,
+            Version::V26_4,
+            sb_play::SET_GAME_RULE,
+            bogus_gr.as_slice(),
+        )
+        .is_err()
+    );
+
+    // minecraft:mod_list filtering in both Configuration and Play across versions
+    let ok_mod = build_mod_list_payload("minecraft:mod_list", &"a".repeat(256), &"b".repeat(64));
+    let long_mod = build_mod_list_payload("minecraft:mod_list", &"a".repeat(257), "v");
+    let long_prop = build_mod_list_payload(":mod_list", "mod", &"b".repeat(65));
+    let mut brand = BufWriter::new();
+    brand.write_string("minecraft:brand");
+    brand.write_string("vanilla");
+
+    for (v, play_cp_id) in [
+        (Version::V1_21_4, 20),
+        (Version::V1_21_11, 21),
+        (Version::V26_3, 22),
+        (Version::V26_4, 22),
+    ] {
+        // Config state
+        assert_eq!(
+            translate_preplay_serverbound(
+                &reg,
+                931,
+                v,
+                PrePlayState::Config,
+                sb_config::CUSTOM_PAYLOAD,
+                &ok_mod,
+            )
+            .unwrap(),
+            PacketAction::Pass
+        );
+        assert_eq!(
+            translate_preplay_serverbound(
+                &reg,
+                931,
+                v,
+                PrePlayState::Config,
+                sb_config::CUSTOM_PAYLOAD,
+                &long_mod,
+            )
+            .unwrap(),
+            PacketAction::Cancel { extras: Vec::new() }
+        );
+        assert_eq!(
+            translate_preplay_serverbound(
+                &reg,
+                931,
+                v,
+                PrePlayState::Config,
+                sb_config::CUSTOM_PAYLOAD,
+                &long_prop,
+            )
+            .unwrap(),
+            PacketAction::Cancel { extras: Vec::new() }
+        );
+
+        // Play state
+        let ok_play = translate_play_serverbound(&reg, 931, v, play_cp_id, &ok_mod).unwrap();
+        assert!(!matches!(ok_play, PacketAction::Cancel { .. }));
+        assert_eq!(
+            translate_play_serverbound(&reg, 931, v, play_cp_id, &long_mod).unwrap(),
+            PacketAction::Cancel { extras: Vec::new() }
+        );
+        assert_eq!(
+            translate_play_serverbound(&reg, 931, v, play_cp_id, &long_prop).unwrap(),
+            PacketAction::Cancel { extras: Vec::new() }
+        );
+        let brand_play =
+            translate_play_serverbound(&reg, 931, v, play_cp_id, brand.as_slice()).unwrap();
+        assert!(!matches!(brand_play, PacketAction::Cancel { .. }));
+    }
+}
+
+#[test]
+fn diagnostics_bounded_rate_limiting_and_summary() {
+    // Live warning rate limiting: 1..=ANNOUNCE_FAULTS announce, next is notice, rest suppressed
+    let mut diag = ConnDiag::new();
+    for i in 1..=ANNOUNCE_FAULTS {
+        assert_eq!(
+            diag.record_fault(PacketState::Play, PacketBound::Clientbound, 47, "eof"),
+            FaultAnnouncement::Announce { occurrence: i }
+        );
+    }
+    assert_eq!(
+        diag.record_fault(PacketState::Play, PacketBound::Clientbound, 47, "eof2"),
+        FaultAnnouncement::SuppressedNotice {
+            occurrence: ANNOUNCE_FAULTS + 1
+        }
+    );
+    assert_eq!(
+        diag.record_fault(PacketState::Play, PacketBound::Clientbound, 47, "eof3"),
+        FaultAnnouncement::Suppressed
+    );
+    assert_eq!(diag.fault_events.len(), 1);
+    assert_eq!(diag.fault_events[0].first_error, "eof");
+    assert_eq!(diag.fault_events[0].last_error, "eof3");
+
+    // Routine drops are bounded separately and cannot crowd out faults
+    let mut bounded = ConnDiag::new();
+    for id in 0..(MAX_DROPS as i32 + 16) {
+        bounded.record_drop(PacketState::Play, PacketBound::Clientbound, id);
+    }
+    assert_eq!(bounded.drop_events.len(), MAX_DROPS);
+    assert_eq!(bounded.untracked_drops, 16);
+    assert_eq!(bounded.dropped, MAX_DROPS as u64 + 16);
+
+    for id in 0..(MAX_EVENTS as i32 + 10) {
+        let ann = bounded.record_fault(PacketState::Play, PacketBound::Clientbound, id, "err");
+        if (id as usize) < MAX_EVENTS {
+            assert_eq!(ann, FaultAnnouncement::Announce { occurrence: 1 });
+        } else {
+            assert_eq!(ann, FaultAnnouncement::Suppressed);
+        }
+    }
+    assert_eq!(bounded.fault_events.len(), MAX_EVENTS);
+    assert_eq!(bounded.untracked_faults, 10);
+
+    // Message clipping is UTF-8 boundary safe
+    let long_utf8 = "ă".repeat(MAX_MESSAGE); // 2 bytes per char -> 480 bytes
+    let clipped = clip_message(&long_utf8);
+    assert!(clipped.ends_with("..."));
+    assert!(clipped.len() <= MAX_MESSAGE + 3);
+
+    // Packet names resolve host and version-remapped serverbound packet IDs
+    assert_eq!(
+        packet_name(
+            Version::V1_21_11,
+            PacketState::Play,
+            PacketBound::Clientbound,
+            cb_play::LEVEL_CHUNK_WITH_LIGHT,
+        ),
+        "level_chunk_with_light"
+    );
+    assert_eq!(
+        packet_name(
+            Version::V1_21_4,
+            PacketState::Play,
+            PacketBound::Serverbound,
+            20,
+        ),
+        "custom_payload"
+    );
+    assert_eq!(
+        packet_name(
+            Version::V26_1,
+            PacketState::Play,
+            PacketBound::Serverbound,
+            57,
+        ),
+        "set_game_rule"
+    );
+
+    // Tracked translation records into ConnRegistry and produces Display + JSON summary on leave
+    let reg = ConnRegistry::new();
+    let (res, ann) = translate_preplay_clientbound_tracked(
+        &reg,
+        940,
+        Version::V1_21_11,
+        PrePlayState::Login,
+        2,
+        &[0u8; 4],
+    );
+    assert!(res.is_err());
+    assert_eq!(ann, FaultAnnouncement::Announce { occurrence: 1 });
+    let summary = reg.remove_with_summary(940).unwrap();
+    assert!(summary.has_faults());
+    assert_eq!(summary.diag.faults, 1);
+    let text = summary.to_string();
+    assert!(text.contains("login_finished"));
+    assert!(text.contains("faults=1"));
+    let json = summary.to_json();
+    assert!(json.contains("\"kind\":\"summary\""));
+    assert!(json.contains("\"name\":\"login_finished\""));
+    assert!(reg.remove_with_summary(940).is_none());
 }

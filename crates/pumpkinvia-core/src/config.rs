@@ -1,8 +1,9 @@
 use crate::codec::{BufReader, BufWriter, CodecError};
-use crate::generated::packets::cb_config;
+use crate::generated::packets::{cb_config, sb_config};
 use crate::generated::tags::{REMOVED_REGISTRIES, TAG_ADDED, TAG_REMOVED_REGISTRIES, TAG_RENAMES};
 use crate::mappings;
 use crate::nbt::{NbtTag, read_nameless, write_nameless};
+use crate::play_sb::mod_list_exceeds_26_4_1_caps;
 use crate::state::{ConnState, DimensionInfo, PacketAction, Version};
 use crate::text;
 
@@ -56,11 +57,17 @@ pub fn translate_serverbound(
     from: Version,
 ) -> Result<PacketAction, CodecError> {
     if from >= Version::V26_4 {
+        if packet_id == sb_config::CUSTOM_PAYLOAD && mod_list_exceeds_26_4_1_caps(payload) {
+            return Ok(PacketAction::Cancel { extras: Vec::new() });
+        }
         return Ok(PacketAction::Pass);
     }
     let Some(mapped_id) = mappings::remap_sb_config(packet_id, from) else {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
     };
+    if mapped_id == sb_config::CUSTOM_PAYLOAD && mod_list_exceeds_26_4_1_caps(payload) {
+        return Ok(PacketAction::Cancel { extras: Vec::new() });
+    }
     if mapped_id == packet_id {
         Ok(PacketAction::Pass)
     } else {

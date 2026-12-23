@@ -38,15 +38,28 @@ Download `pumpkinvia.wasm` from the latest **[GitHub Releases](https://github.co
 
 ## Building & Testing
 
-All formatting, lints, unit tests, and `wasm32-wasip3` builds are run on **GitHub Actions** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+All formatting, lints, unit tests, ProtoDef wire-schema checks, and `wasm32-wasip3` builds are run on **GitHub Actions** via [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p pumpkinvia-core --all-targets
-cargo clippy -p pumpkinvia-core --all-targets -- -D warnings
+cargo test -p pumpkinvia-core -p pumpkinvia-xlate --all-targets
+cargo clippy -p pumpkinvia-core -p pumpkinvia-xlate --all-targets -- -D warnings
 cargo clippy -p pumpkinvia --target wasm32-wasip3 -- -D warnings
 cargo build --release -p pumpkinvia --target wasm32-wasip3
 ```
+
+### Offline Packet Translator (`pumpkinvia-xlate`) & ProtoDef Schema Check
+
+`crates/pumpkinvia-xlate` wraps the translation engine as a standalone CLI that reads uncompressed VarInt-framed Minecraft packets on `stdin`, emits translated frames on `stdout`, and reports structured JSON faults/diagnostics on `stderr`:
+
+```bash
+cargo build -p pumpkinvia-xlate
+cd tools/schema-check && npm install && node suite.mjs
+```
+
+### Diagnostics
+
+Per-connection diagnostics (`crates/pumpkinvia-core/src/diag.rs`) track packet counts, bounded fault tables, and routine drops with rate-limited live warnings (`ANNOUNCE_FAULTS = 3`) and a concise disconnect summary logged on `PlayerLeaveEvent`.
 
 Regenerating tables from `.ref/ViaVersion`, `.ref/ViaBackwards`, and `.ref/Pumpkin`:
 
