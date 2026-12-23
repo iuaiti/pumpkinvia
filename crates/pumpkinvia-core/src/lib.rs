@@ -44,12 +44,9 @@ pub fn translate_preplay_clientbound_tracked(
             PrePlayState::Login => login::translate_clientbound(packet_id, payload, version),
             PrePlayState::Config => config::translate_clientbound(packet_id, payload, conn),
         };
-        let announce = conn.diag.record_result(
-            pkt_state,
-            PacketBound::Clientbound,
-            packet_id,
-            &result,
-        );
+        let announce =
+            conn.diag
+                .record_result(pkt_state, PacketBound::Clientbound, packet_id, &result);
         (result, announce)
     })
 }
@@ -79,12 +76,9 @@ pub fn translate_preplay_serverbound_tracked(
             PrePlayState::Login => login::translate_serverbound(packet_id, payload, version),
             PrePlayState::Config => config::translate_serverbound(packet_id, payload, version),
         };
-        let announce = conn.diag.record_result(
-            pkt_state,
-            PacketBound::Serverbound,
-            packet_id,
-            &result,
-        );
+        let announce =
+            conn.diag
+                .record_result(pkt_state, PacketBound::Serverbound, packet_id, &result);
         (result, announce)
     })
 }

@@ -4,9 +4,7 @@ use pumpkinvia_core::codec::{
     BufReader, BufWriter, ceil_log2, convert_bitset_26_3_to_legacy, decode_block_pos,
     encode_block_pos, legacy_i16_to_vel, vel_to_legacy_i16,
 };
-use pumpkinvia_core::diag::{
-    ANNOUNCE_FAULTS, MAX_DROPS, MAX_EVENTS, MAX_MESSAGE, clip_message,
-};
+use pumpkinvia_core::diag::{ANNOUNCE_FAULTS, MAX_DROPS, MAX_EVENTS, MAX_MESSAGE, clip_message};
 use pumpkinvia_core::generated::ids::{
     BED_STATE_MIN_26_4, BLOCK_STATE_COUNTS, arg_26_4, comp_26_4, entity_26_4,
 };
@@ -2321,8 +2319,7 @@ fn s778_779_set_game_rule_edge_cases_and_mod_list() {
         sb_play::SET_GAME_RULE,
         big_gr.as_slice(),
     )
-    .unwrap()
-    else {
+    .unwrap() else {
         panic!("expected Rewrite for deduplicated SET_GAME_RULE");
     };
     let mut br = BufReader::new(&payload);

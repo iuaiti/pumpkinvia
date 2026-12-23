@@ -478,12 +478,14 @@ function buildFullClientboundStream () {
     .toBuffer()))
   playFrames.push(framePacket(122, new Buf().u8(3).varint(0).str('minecraft:ambient.cave').toBuffer()))
 
-  // 49: level_particles (id=0 simple particle)
+  // 49: level_particles (26.4 format: particle first, sx/sy/sz, varint count + rand_type)
   playFrames.push(framePacket(49, new Buf()
+    .varint(0) // simple particle id
     .bool(false).bool(false)
     .f64(0.0).f64(65.0).f64(0.0)
     .f32(0.0).f32(0.0).f32(0.0)
-    .f32(0.1).i32(4).varint(0)
+    .f32(0.1).f32(0.1).f32(0.1)
+    .varint(4).varint(0)
     .toBuffer()))
 
   // 37: explode

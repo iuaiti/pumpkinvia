@@ -49,9 +49,8 @@ struct Config {
 
 fn parse_version(raw: &str) -> Result<Version, String> {
     if let Ok(proto) = raw.parse::<i32>() {
-        return Version::from_protocol(proto).ok_or_else(|| {
-            format!("unsupported client protocol {proto} (supported: 769..=778)")
-        });
+        return Version::from_protocol(proto)
+            .ok_or_else(|| format!("unsupported client protocol {proto} (supported: 769..=778)"));
     }
     match raw {
         "1.21.4" => Ok(Version::V1_21_4),
@@ -214,7 +213,10 @@ fn write_both_frame<W: Write>(
 
 fn write_error_json<W: Write>(err_out: &mut W, kind: &str, packet: i64, message: &str) {
     let mut line = String::with_capacity(128);
-    let _ = write!(line, "{{\"kind\":\"{kind}\",\"packet\":{packet},\"message\":");
+    let _ = write!(
+        line,
+        "{{\"kind\":\"{kind}\",\"packet\":{packet},\"message\":"
+    );
     push_json_string(&mut line, message);
     line.push_str("}\n");
     let _ = err_out.write_all(line.as_bytes());
