@@ -129,8 +129,8 @@ impl ResourcePackConfig {
                 }
                 Section::ResourcePack => match key {
                     "enabled" => {
-                        cfg.enabled =
-                            parse_toml_bool(val).map_err(|e| format!("config.toml:{line_no}: {e}"))?;
+                        cfg.enabled = parse_toml_bool(val)
+                            .map_err(|e| format!("config.toml:{line_no}: {e}"))?;
                     }
                     "url" => {
                         cfg.url = parse_toml_string(val)
@@ -144,16 +144,16 @@ impl ResourcePackConfig {
                         .map_err(|e| format!("config.toml:{line_no}: {e}"))?;
                     }
                     "forced" => {
-                        cfg.forced =
-                            parse_toml_bool(val).map_err(|e| format!("config.toml:{line_no}: {e}"))?;
+                        cfg.forced = parse_toml_bool(val)
+                            .map_err(|e| format!("config.toml:{line_no}: {e}"))?;
                     }
                     "prompt" => {
                         cfg.prompt = parse_toml_string(val)
                             .map_err(|e| format!("config.toml:{line_no}: {e}"))?;
                     }
                     "inject_item_names" => {
-                        cfg.inject_item_names =
-                            parse_toml_bool(val).map_err(|e| format!("config.toml:{line_no}: {e}"))?;
+                        cfg.inject_item_names = parse_toml_bool(val)
+                            .map_err(|e| format!("config.toml:{line_no}: {e}"))?;
                     }
                     other => {
                         return Err(format!(

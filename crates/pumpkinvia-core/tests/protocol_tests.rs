@@ -2600,10 +2600,7 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert_eq!(pack_1214.url, "https://cdn.example/override-1214.zip");
     assert_eq!(pack_1214.sha1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     let pack_12111 = parsed.resolve_for(Version::V1_21_11).unwrap();
-    assert_eq!(
-        pack_12111.url,
-        "https://cdn.example/items-1.21.11-774.zip"
-    );
+    assert_eq!(pack_12111.url, "https://cdn.example/items-1.21.11-774.zip");
     assert_eq!(pack_12111.sha1, "0123456789abcdef0123456789abcdef01234567");
     assert!(ResourcePackConfig::from_toml("[resource_pack]\nsha1 = \"bad\"").is_err());
     assert!(ResourcePackConfig::from_toml("[resource_pack]\nnope = true").is_err());
@@ -2641,14 +2638,17 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
 
     // 4) copper_sword (1053) injects item_model + item_name on 1.21.4, NOT on 1.21.9+
-    let PacketAction::Rewrite { payload: cs_1214, .. } = translate_play_clientbound(
+    let PacketAction::Rewrite {
+        payload: cs_1214, ..
+    } = translate_play_clientbound(
         &reg,
         960,
         Version::V1_21_4,
         cb_play::CONTAINER_SET_SLOT,
         &copper_sword_slot,
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected Rewrite");
     };
     let mut r = BufReader::new(&cs_1214);
@@ -2671,14 +2671,17 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert_eq!(r.remaining(), 0);
 
     // On 1.21.9, copper_sword exists natively -> 0 components injected
-    let PacketAction::Rewrite { payload: cs_1219, .. } = translate_play_clientbound(
+    let PacketAction::Rewrite {
+        payload: cs_1219, ..
+    } = translate_play_clientbound(
         &reg,
         964,
         Version::V1_21_9,
         cb_play::CONTAINER_SET_SLOT,
         &copper_sword_slot,
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected Rewrite");
     };
     let mut r9 = BufReader::new(&cs_1219);
@@ -2693,14 +2696,17 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
     // 5) copper_helmet (1095) injects item_model + item_name + equippable on 1.21.6
     let copper_helmet_slot = build_container_slot_26_4(1095, &[]);
-    let PacketAction::Rewrite { payload: ch_1216, .. } = translate_play_clientbound(
+    let PacketAction::Rewrite {
+        payload: ch_1216, ..
+    } = translate_play_clientbound(
         &reg,
         962,
         Version::V1_21_6,
         cb_play::CONTAINER_SET_SLOT,
         &copper_helmet_slot,
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected Rewrite");
     };
     let mut r6 = BufReader::new(&ch_1216);
@@ -2739,14 +2745,17 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             (comp_26_4::CUSTOM_NAME, custom_name.as_slice()),
         ],
     );
-    let PacketAction::Rewrite { payload: exp_out, .. } = translate_play_clientbound(
+    let PacketAction::Rewrite {
+        payload: exp_out, ..
+    } = translate_play_clientbound(
         &reg,
         960,
         Version::V1_21_4,
         cb_play::CONTAINER_SET_SLOT,
         &explicit_slot,
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected Rewrite");
     };
     let mut re = BufReader::new(&exp_out);
@@ -2793,14 +2802,18 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         PacketAction::Cancel { extras: Vec::new() }
     );
     // After decline, new slots no longer inject synthetic components
-    let PacketAction::Rewrite { payload: after_decline, .. } = translate_play_clientbound(
+    let PacketAction::Rewrite {
+        payload: after_decline,
+        ..
+    } = translate_play_clientbound(
         &reg,
         960,
         Version::V1_21_4,
         cb_play::CONTAINER_SET_SLOT,
         &copper_sword_slot,
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected Rewrite");
     };
     let mut rd = BufReader::new(&after_decline);
@@ -2847,7 +2860,8 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         sb_creative_1216,
         creative_in.as_slice(),
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected Rewrite for creative roundtrip");
     };
     assert_eq!(cr_id, sb_play::SET_CREATIVE_MODE_SLOT);

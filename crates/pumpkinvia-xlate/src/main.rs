@@ -142,9 +142,12 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
                 let val = iter
                     .next()
                     .ok_or_else(|| "--item-pack-sha1 requires a value".to_owned())?;
-                if !val.is_empty() && (val.len() != 40 || !val.bytes().all(|b| b.is_ascii_hexdigit()))
+                if !val.is_empty()
+                    && (val.len() != 40 || !val.bytes().all(|b| b.is_ascii_hexdigit()))
                 {
-                    return Err(format!("invalid --item-pack-sha1 `{val}` (expected 40 hex chars)"));
+                    return Err(format!(
+                        "invalid --item-pack-sha1 `{val}` (expected 40 hex chars)"
+                    ));
                 }
                 resource_pack.sha1 = val.to_ascii_lowercase();
             }

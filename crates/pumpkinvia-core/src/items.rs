@@ -1127,7 +1127,7 @@ fn write_component_for_target(
                     w.write_varint(filtered_exact.len() as i32);
                     for (cid, mapped, bytes) in filtered_exact {
                         w.write_varint(mapped);
-                        write_component_for_target(cid, &bytes, target, &[], w)?;
+                        write_component_for_target(cid, &bytes, target, &[], pack_opts, w)?;
                     }
                     w.write_varint(partial_ids.len() as i32);
                     for pid in partial_ids {
@@ -1818,9 +1818,11 @@ fn translate_component_patch_n2o(
         && let Some(info) = pack::lookup_missing_item(item_id_26_4, target)
     {
         if !has_item_model {
-            let mapped_model_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
+            let mapped_model_cid =
+                mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
             if mapped_model_cid >= 0 {
-                let mut mw = BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
+                let mut mw =
+                    BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
                 mw.write_string(&format!("{ITEM_PACK_NAMESPACE}:{}", info.name));
                 out_added.push((mapped_model_cid, mw.into_vec()));
             }
@@ -2027,9 +2029,11 @@ pub fn translate_item_cost_n2o_with_pack(
         && let Some(info) = pack::lookup_missing_item(item_id, target)
     {
         if !has_item_model {
-            let mapped_model_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
+            let mapped_model_cid =
+                mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
             if mapped_model_cid >= 0 {
-                let mut mw = BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
+                let mut mw =
+                    BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
                 mw.write_string(&format!("{ITEM_PACK_NAMESPACE}:{}", info.name));
                 out_comps.push((mapped_model_cid, mw.into_vec()));
             }

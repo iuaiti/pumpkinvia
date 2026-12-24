@@ -1267,7 +1267,12 @@ fn translate_update_advancements(
         if has_display {
             text::rewrite_text_component_wire(&mut r, &mut display_buf, target)?;
             text::rewrite_text_component_wire(&mut r, &mut display_buf, target)?;
-            items::translate_item_template_n2o_with_pack(&mut r, &mut display_buf, target, pack_opts)?;
+            items::translate_item_template_n2o_with_pack(
+                &mut r,
+                &mut display_buf,
+                target,
+                pack_opts,
+            )?;
             display_buf.write_varint(r.read_varint()?); // frame_type
             let flags = r.read_i32()?;
             display_buf.write_i32(flags);

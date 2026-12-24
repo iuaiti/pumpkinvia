@@ -146,7 +146,9 @@ pub fn translate_serverbound(
         sb_play::CUSTOM_PAYLOAD if mod_list_exceeds_26_4_1_caps(payload) => {
             Ok(PacketAction::Cancel { extras: Vec::new() })
         }
-        sb_play::RESOURCE_PACK => translate_resource_pack_response(packet_id, target_id, payload, conn),
+        sb_play::RESOURCE_PACK => {
+            translate_resource_pack_response(packet_id, target_id, payload, conn)
+        }
         sb_play::SET_CREATIVE_MODE_SLOT => {
             translate_creative_slot(target_id, payload, from, conn.item_pack.is_some())
         }
