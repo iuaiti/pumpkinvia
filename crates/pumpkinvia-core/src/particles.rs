@@ -1,6 +1,7 @@
 use crate::codec::{BufReader, BufWriter, CodecError};
 use crate::items;
 use crate::mappings;
+use crate::pack::ItemPackOptions;
 use crate::state::Version;
 
 /// 26.4 `Particle` IDs (`pumpkin_data::particle::Particle`)
@@ -37,6 +38,16 @@ pub fn translate_particle_n2o(
     w: &mut BufWriter,
     target: Version,
 ) -> Result<(), CodecError> {
+    translate_particle_n2o_with_pack(r, w, target, ItemPackOptions::DISABLED)
+}
+
+/// Translates a 26.4 `Particle` into `target` format with optional newer-item pack injection.
+pub fn translate_particle_n2o_with_pack(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    target: Version,
+    pack_opts: ItemPackOptions,
+) -> Result<(), CodecError> {
     let pid = r.read_varint()?;
     let mapped = mappings::remap_particle(pid, target);
     let safe_id = if mapped >= 0 { mapped } else { 0 };
@@ -48,7 +59,7 @@ pub fn translate_particle_n2o(
             w.write_varint(mappings::remap_block_state(state, target));
         }
         P_ITEM => {
-            items::translate_item_template_n2o(r, w, target)?;
+            items::translate_item_template_n2o_with_pack(r, w, target, pack_opts)?;
         }
         P_DUST => {
             w.write_i32(r.read_i32()?);
@@ -150,8 +161,18 @@ pub fn translate_level_particles(
     w: &mut BufWriter,
     target: Version,
 ) -> Result<(), CodecError> {
+    translate_level_particles_with_pack(r, w, target, ItemPackOptions::DISABLED)
+}
+
+/// Translates 26.4 `LEVEL_PARTICLES` into `target` format with optional newer-item pack injection.
+pub fn translate_level_particles_with_pack(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    target: Version,
+    pack_opts: ItemPackOptions,
+) -> Result<(), CodecError> {
     let mut particle_buf = BufWriter::new();
-    translate_particle_n2o(r, &mut particle_buf, target)?;
+    translate_particle_n2o_with_pack(r, &mut particle_buf, target, pack_opts)?;
 
     let override_limiter = r.read_bool()?;
     let always_show = r.read_bool()?;

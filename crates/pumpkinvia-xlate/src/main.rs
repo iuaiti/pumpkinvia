@@ -7,9 +7,9 @@ use pumpkinvia_core::codec::{BufReader, BufWriter};
 use pumpkinvia_core::diag::push_json_string;
 use pumpkinvia_core::generated::packets::{cb_config, cb_play, sb_config, sb_play};
 use pumpkinvia_core::{
-    ConnRegistry, PacketAction, PacketBound, PacketState, PrePlayState, Version, packet_name,
-    translate_play_clientbound, translate_play_serverbound, translate_preplay_clientbound,
-    translate_preplay_serverbound,
+    ConnRegistry, PacketAction, PacketBound, PacketState, PrePlayState, ResourcePackConfig,
+    Version, packet_name, translate_play_clientbound, translate_play_serverbound,
+    translate_preplay_clientbound, translate_preplay_serverbound,
 };
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -19,17 +19,24 @@ const SB_LOGIN_ACKNOWLEDGED: i32 = 3;
 const USAGE: &str = "\
 usage: pumpkinvia-xlate --client <protocol|version> --state <login|config|play>
                         --bound <clientbound|serverbound|both> [--auto-state] [--diagnostics]
+                        [--item-pack-url <url>] [--item-pack-sha1 <hex>]
+                        [--item-pack-forced] [--item-pack-prompt <text>] [--no-item-names]
 
 Translates a stream of uncompressed VarInt-framed Minecraft packets from stdin to stdout
 against PumpkinVia's host protocol (26.4.1 / 779).
 
 Options:
-  --client <ver>    Target client protocol (769..778) or version (1.21.4 .. 26.4)
-  --state <state>   Starting state: login | config | configuration | play
-  --bound <dir>     Stream direction: clientbound | serverbound | both
-  --auto-state      Advance protocol state automatically on state-transition packets
-  --diagnostics     Print connection diagnostics summary JSON line to stderr at EOF
-  -h, --help        Show this help text";
+  --client <ver>           Target client protocol (769..778) or version (1.21.4 .. 26.4)
+  --state <state>          Starting state: login | config | configuration | play
+  --bound <dir>            Stream direction: clientbound | serverbound | both
+  --auto-state             Advance protocol state automatically on state-transition packets
+  --diagnostics            Print connection diagnostics summary JSON line to stderr at EOF
+  --item-pack-url <url>    Enable opt-in newer-item resource pack with this URL
+  --item-pack-sha1 <hex>   Optional 40-char SHA-1 hash for --item-pack-url
+  --item-pack-forced       Mark the item resource pack as forced
+  --item-pack-prompt <txt> Optional prompt message for the item resource pack
+  --no-item-names          Disable injecting fallback minecraft:item_name components
+  -h, --help               Show this help text";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BoundMode {
@@ -38,13 +45,14 @@ enum BoundMode {
     Both,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Config {
     client: Version,
     state: PacketState,
     bound: BoundMode,
     auto_state: bool,
     diagnostics: bool,
+    resource_pack: ResourcePackConfig,
 }
 
 fn parse_version(raw: &str) -> Result<Version, String> {
@@ -98,6 +106,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
     let mut bound: Option<BoundMode> = None;
     let mut auto_state = false;
     let mut diagnostics = false;
+    let mut resource_pack = ResourcePackConfig::default();
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -122,6 +131,31 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
             }
             "--auto-state" => auto_state = true,
             "--diagnostics" => diagnostics = true,
+            "--item-pack-url" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--item-pack-url requires a value".to_owned())?;
+                resource_pack.enabled = true;
+                resource_pack.url = val;
+            }
+            "--item-pack-sha1" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--item-pack-sha1 requires a value".to_owned())?;
+                if !val.is_empty() && (val.len() != 40 || !val.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(format!("invalid --item-pack-sha1 `{val}` (expected 40 hex chars)"));
+                }
+                resource_pack.sha1 = val.to_ascii_lowercase();
+            }
+            "--item-pack-forced" => resource_pack.forced = true,
+            "--item-pack-prompt" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--item-pack-prompt requires a value".to_owned())?;
+                resource_pack.prompt = val;
+            }
+            "--no-item-names" => resource_pack.inject_item_names = false,
             other => return Err(format!("unknown argument \"{other}\"")),
         }
     }
@@ -135,6 +169,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Option<Config>,
         bound,
         auto_state,
         diagnostics,
+        resource_pack,
     }))
 }
 
@@ -291,9 +326,17 @@ fn run_stream<R: Read, W: Write, E: Write>(
     output: &mut W,
     err_out: &mut E,
 ) -> ExitCode {
-    let registry = ConnRegistry::new();
+    let Config {
+        client,
+        state: start_state,
+        bound: bound_mode,
+        auto_state,
+        diagnostics,
+        resource_pack,
+    } = cfg;
+    let registry = ConnRegistry::with_resource_pack(resource_pack);
     let conn_id: u64 = 1;
-    let mut state = cfg.state;
+    let mut state = start_state;
     let mut packet_index: u64 = 0;
     let mut had_error = false;
     let mut frame_buf = Vec::new();
@@ -322,7 +365,7 @@ fn run_stream<R: Read, W: Write, E: Write>(
         }
 
         let mut reader = BufReader::new(&frame_buf);
-        let bound = match cfg.bound {
+        let bound = match bound_mode {
             BoundMode::Clientbound => PacketBound::Clientbound,
             BoundMode::Serverbound => PacketBound::Serverbound,
             BoundMode::Both => match reader.read_u8() {
@@ -370,7 +413,7 @@ fn run_stream<R: Read, W: Write, E: Write>(
             (PacketState::Login, PacketBound::Clientbound) => translate_preplay_clientbound(
                 &registry,
                 conn_id,
-                cfg.client,
+                client,
                 PrePlayState::Login,
                 packet_id,
                 payload,
@@ -378,7 +421,7 @@ fn run_stream<R: Read, W: Write, E: Write>(
             (PacketState::Login, PacketBound::Serverbound) => translate_preplay_serverbound(
                 &registry,
                 conn_id,
-                cfg.client,
+                client,
                 PrePlayState::Login,
                 packet_id,
                 payload,
@@ -386,7 +429,7 @@ fn run_stream<R: Read, W: Write, E: Write>(
             (PacketState::Config, PacketBound::Clientbound) => translate_preplay_clientbound(
                 &registry,
                 conn_id,
-                cfg.client,
+                client,
                 PrePlayState::Config,
                 packet_id,
                 payload,
@@ -394,21 +437,21 @@ fn run_stream<R: Read, W: Write, E: Write>(
             (PacketState::Config, PacketBound::Serverbound) => translate_preplay_serverbound(
                 &registry,
                 conn_id,
-                cfg.client,
+                client,
                 PrePlayState::Config,
                 packet_id,
                 payload,
             ),
             (PacketState::Play, PacketBound::Clientbound) => {
-                translate_play_clientbound(&registry, conn_id, cfg.client, packet_id, payload)
+                translate_play_clientbound(&registry, conn_id, client, packet_id, payload)
             }
             (PacketState::Play, PacketBound::Serverbound) => {
-                translate_play_serverbound(&registry, conn_id, cfg.client, packet_id, payload)
+                translate_play_serverbound(&registry, conn_id, client, packet_id, payload)
             }
         };
 
         let emit = |out: &mut W, out_id: i32, out_payload: &[u8]| -> Result<(), io::Error> {
-            match cfg.bound {
+            match bound_mode {
                 BoundMode::Clientbound | BoundMode::Serverbound => {
                     write_single_frame(out, out_id, out_payload)
                 }
@@ -446,7 +489,7 @@ fn run_stream<R: Read, W: Write, E: Write>(
                 write_fault_json(
                     err_out,
                     packet_index,
-                    cfg.client,
+                    client,
                     state,
                     bound,
                     packet_id,
@@ -467,8 +510,8 @@ fn run_stream<R: Read, W: Write, E: Write>(
             return ExitCode::from(1);
         }
 
-        if cfg.auto_state {
-            maybe_advance_state(&mut state, cfg.client, bound, packet_id);
+        if auto_state {
+            maybe_advance_state(&mut state, client, bound, packet_id);
         }
         packet_index = packet_index.saturating_add(1);
     }
@@ -478,13 +521,13 @@ fn run_stream<R: Read, W: Write, E: Write>(
         return ExitCode::from(1);
     }
 
-    if cfg.diagnostics {
+    if diagnostics {
         if let Some(summary) = registry.remove_with_summary(conn_id) {
             let mut line = summary.to_json();
             line.push('\n');
             let _ = err_out.write_all(line.as_bytes());
         } else {
-            let empty = pumpkinvia_core::ConnDiag::new().summary(conn_id, cfg.client);
+            let empty = pumpkinvia_core::ConnDiag::new().summary(conn_id, client);
             let mut line = empty.to_json();
             line.push('\n');
             let _ = err_out.write_all(line.as_bytes());
@@ -593,6 +636,7 @@ mod tests {
             bound: BoundMode::Clientbound,
             auto_state: true,
             diagnostics: true,
+            resource_pack: ResourcePackConfig::default(),
         };
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -624,6 +668,7 @@ mod tests {
             bound: BoundMode::Clientbound,
             auto_state: false,
             diagnostics: true,
+            resource_pack: ResourcePackConfig::default(),
         };
         let mut out = Vec::new();
         let mut err = Vec::new();

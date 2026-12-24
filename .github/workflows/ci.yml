@@ -34,6 +34,7 @@ jobs:
         with:
           node-version: 22
       - run: cargo build -p pumpkinvia-xlate
+      - run: python3 tools/build_item_pack.py --self-test
       - run: npm install --no-audit --no-fund
         working-directory: tools/schema-check
       - run: node suite.mjs

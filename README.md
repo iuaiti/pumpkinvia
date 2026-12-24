@@ -31,6 +31,32 @@ Download `pumpkinvia.wasm` from the latest **[GitHub Releases](https://github.co
 
 - **WebAssembly component (`wasm32-wasip3`)**: `pumpkinvia.wasm` (sandboxed via Wasmtime, supports unload/reload).
 
+## Newer Item Resource Pack (`1.21.4` – `26.3`, Opt-In)
+
+**Disabled by default.** When enabled, PumpkinVia offers a resource pack containing newer (`1.21.5`–`26.4`) item models, textures, worn armor equipment layers, and official item names to older clients (`1.21.4`–`26.3`), and attaches `minecraft:item_model` (plus optional `minecraft:item_name` and worn `minecraft:equippable`) to downgraded items without touching items that already exist natively on that version or items with explicit custom models/names.
+
+No Mojang assets are bundled in this repository or in plugin releases. To enable it:
+
+1. Generate the resource pack `.zip` directly from Mojang's official `26.4.1` client JAR:
+   ```bash
+   # Single universal pack working across 1.21.4 - 26.3:
+   python3 tools/build_item_pack.py --out pumpkinvia-items.zip
+
+   # Or separate minimal packs per version:
+   python3 tools/build_item_pack.py --per-version --out-dir packs/
+   ```
+2. Host the generated `.zip` on any HTTP(S) URL (or pass `--serve 8080` for local testing).
+3. Edit `plugins/data/pumpkinvia/config.toml` (created automatically on first start; requires `fs.read.data` and `fs.write.data`):
+   ```toml
+   [resource_pack]
+   enabled = true
+   url = "https://your-host.example/pumpkinvia-items.zip"
+   sha1 = "<40-char-sha1-from-script>"
+   forced = false
+   prompt = "Download PumpkinVia item textures for newer Minecraft items?"
+   inject_item_names = true
+   ```
+
 ## Version Compatibility & Encryption Notes
 
 - Because Pumpkin `26.4.1` added `v-26-4-1` to `enum java-minecraft-version` in `pumpkin:plugin@0.2.1`, builds targeting **Pumpkin `26.4.1`** require Pumpkin `26.4.1` (`0.3.0+26.4.1-26.70`). For older **Pumpkin `26.4`** servers, use release `v0.1.0-beta.1`.

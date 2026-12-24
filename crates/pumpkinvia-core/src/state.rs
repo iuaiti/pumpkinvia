@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use crate::diag::{ConnDiag, ConnSummary};
+use crate::pack::{ItemPackOptions, ResolvedItemPack, ResourcePackConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -50,6 +51,22 @@ impl Version {
             Self::V26_2 => 776,
             Self::V26_3 => 777,
             Self::V26_4 => 778,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_21_4 => "1.21.4",
+            Self::V1_21_5 => "1.21.5",
+            Self::V1_21_6 => "1.21.6",
+            Self::V1_21_7 => "1.21.7",
+            Self::V1_21_9 => "1.21.9",
+            Self::V1_21_11 => "1.21.11",
+            Self::V26_1 => "26.1",
+            Self::V26_2 => "26.2",
+            Self::V26_3 => "26.3",
+            Self::V26_4 => "26.4",
         }
     }
 
@@ -136,6 +153,8 @@ pub struct ConnState {
     pub sent_mod_list: bool,
     pub last_seen: u64,
     pub diag: ConnDiag,
+    pub item_pack: Option<ResolvedItemPack>,
+    pub item_pack_declined: bool,
 }
 
 impl ConnState {
@@ -162,6 +181,22 @@ impl ConnState {
             sent_mod_list: false,
             last_seen: 0,
             diag: ConnDiag::new(),
+            item_pack: None,
+            item_pack_declined: false,
+        }
+    }
+
+    #[must_use]
+    pub fn item_pack_options(&self) -> ItemPackOptions {
+        if self.item_pack_declined {
+            return ItemPackOptions::DISABLED;
+        }
+        match &self.item_pack {
+            Some(pack) => ItemPackOptions {
+                inject_models: true,
+                inject_names: pack.inject_item_names,
+            },
+            None => ItemPackOptions::DISABLED,
         }
     }
 
@@ -179,15 +214,39 @@ impl ConnState {
 
 #[derive(Default)]
 pub struct ConnRegistry {
-    conns: Mutex<(u64, HashMap<u64, ConnState>)>,
+    conns: Mutex<(u64, HashMap<u64, ConnState>, ResourcePackConfig)>,
 }
 
 impl ConnRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            conns: Mutex::new((0, HashMap::new())),
+            conns: Mutex::new((0, HashMap::new(), ResourcePackConfig::default())),
         }
+    }
+
+    #[must_use]
+    pub fn with_resource_pack(resource_pack: ResourcePackConfig) -> Self {
+        Self {
+            conns: Mutex::new((0, HashMap::new(), resource_pack)),
+        }
+    }
+
+    pub fn set_resource_pack(&self, resource_pack: ResourcePackConfig) {
+        let mut guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.2 = resource_pack;
+    }
+
+    #[must_use]
+    pub fn resource_pack(&self) -> ResourcePackConfig {
+        let guard = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.2.clone()
     }
 
     pub fn with_conn<R>(
@@ -202,6 +261,15 @@ impl ConnRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.0 = guard.0.saturating_add(1);
         let tick = guard.0;
+        let needs_pack = match guard.1.get(&conn_id) {
+            Some(existing) => existing.version != version,
+            None => true,
+        };
+        let resolved_pack = if needs_pack {
+            guard.2.resolve_for(version)
+        } else {
+            None
+        };
         let map = &mut guard.1;
         if !map.contains_key(&conn_id) && map.len() >= 1024 {
             map.retain(|_, s| tick.saturating_sub(s.last_seen) <= 50_000);
@@ -215,10 +283,16 @@ impl ConnRegistry {
                 }
             }
         }
-        let state = map
-            .entry(conn_id)
-            .or_insert_with(|| ConnState::new(version));
-        state.version = version;
+        let state = map.entry(conn_id).or_insert_with(|| {
+            let mut s = ConnState::new(version);
+            s.item_pack = resolved_pack.clone();
+            s
+        });
+        if state.version != version {
+            state.version = version;
+            state.item_pack = resolved_pack;
+            state.item_pack_declined = false;
+        }
         state.last_seen = tick;
         f(state)
     }

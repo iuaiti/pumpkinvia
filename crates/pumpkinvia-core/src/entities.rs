@@ -4,6 +4,7 @@ use crate::generated::packets::cb_play;
 use crate::items;
 use crate::mappings;
 use crate::nbt::{NbtTag, nbt_to_text_json, read_nameless, write_nameless};
+use crate::pack::ItemPackOptions;
 use crate::particles;
 use crate::state::{ConnState, ExtraPacket, PacketAction, Version};
 use crate::text;
@@ -366,6 +367,7 @@ fn write_entity_data_entry(
     orig_type_id: i32,
     val: EntityDataVal,
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<(), CodecError> {
     let target_type_id = match val {
         EntityDataVal::LegacyCompound(_) => {
@@ -426,7 +428,7 @@ fn write_entity_data_entry(
         }
         EntityDataVal::Item(bytes) => {
             let mut sr = BufReader::new(&bytes);
-            items::translate_slot_n2o(&mut sr, w, target)?;
+            items::translate_slot_n2o_with_pack(&mut sr, w, target, pack_opts)?;
         }
         EntityDataVal::Bool(b) => w.write_bool(b),
         EntityDataVal::Rotations(r) | EntityDataVal::Vec3f(r) => {
@@ -459,13 +461,13 @@ fn write_entity_data_entry(
         }
         EntityDataVal::Particle(bytes) => {
             let mut pr = BufReader::new(&bytes);
-            particles::translate_particle_n2o(&mut pr, w, target)?;
+            particles::translate_particle_n2o_with_pack(&mut pr, w, target, pack_opts)?;
         }
         EntityDataVal::Particles(list) => {
             w.write_varint(list.len() as i32);
             for bytes in list {
                 let mut pr = BufReader::new(&bytes);
-                particles::translate_particle_n2o(&mut pr, w, target)?;
+                particles::translate_particle_n2o_with_pack(&mut pr, w, target, pack_opts)?;
             }
         }
         EntityDataVal::VillagerData(d) => {
@@ -970,6 +972,7 @@ pub fn translate_set_equipment(
     conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let target = conn.version;
+    let pack_opts = conn.item_pack_options();
     let mut r = BufReader::new(payload);
     let entity_id = r.read_varint()?;
 
@@ -982,7 +985,7 @@ pub fn translate_set_equipment(
         let slot_id = slot_byte & 0x7F;
         let mut item_w = BufWriter::new();
         let count_peek = r.remaining_slice().first().copied().unwrap_or(0);
-        items::translate_slot_n2o(&mut r, &mut item_w, target)?;
+        items::translate_slot_n2o_with_pack(&mut r, &mut item_w, target, pack_opts)?;
         let item_bytes = item_w.into_vec();
         let is_non_empty = count_peek > 0 && item_bytes != [0];
 
@@ -1298,10 +1301,11 @@ pub fn translate_set_entity_data(
         }
     }
 
+    let pack_opts = conn.item_pack_options();
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(entity_id);
     for (idx, orig_tid, val) in entries {
-        write_entity_data_entry(&mut w, idx, orig_tid, val, target)?;
+        write_entity_data_entry(&mut w, idx, orig_tid, val, target, pack_opts)?;
     }
     w.write_u8(0xFF);
 

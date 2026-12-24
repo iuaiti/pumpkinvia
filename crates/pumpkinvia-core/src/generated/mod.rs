@@ -2,5 +2,6 @@
 pub mod hops;
 pub mod ids;
 pub mod names;
+pub mod newer_items;
 pub mod packets;
 pub mod tags;

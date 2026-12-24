@@ -1,7 +1,9 @@
 use crate::codec::{BufReader, BufWriter, CodecError};
 use crate::generated::ids::comp_26_4;
+use crate::generated::newer_items::NewerItemInfo;
 use crate::mappings;
 use crate::nbt::{NbtTag, read_nameless, write_nameless};
+use crate::pack::{self, ITEM_PACK_NAMESPACE, ItemPackOptions};
 use crate::state::Version;
 use crate::text;
 
@@ -985,6 +987,7 @@ fn write_component_for_target(
     raw: &[u8],
     target: Version,
     hidden_flags_1_21_4: &[i32],
+    pack_opts: ItemPackOptions,
     w: &mut BufWriter,
 ) -> Result<(), CodecError> {
     let mut r = BufReader::new(raw);
@@ -1304,13 +1307,13 @@ fn write_component_for_target(
             }
         }
         comp_26_4::USE_REMAINDER => {
-            translate_item_template_n2o(&mut r, w, target)?;
+            translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
         }
         comp_26_4::CHARGED_PROJECTILES | comp_26_4::BUNDLE_CONTENTS => {
             let len = r.read_varint_len("tpls")?;
             w.write_varint(len as i32);
             for _ in 0..len {
-                translate_item_template_n2o(&mut r, w, target)?;
+                translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
             }
         }
         comp_26_4::CONTAINER => {
@@ -1321,10 +1324,10 @@ fn write_component_for_target(
                 if target >= Version::V26_1 {
                     w.write_bool(has);
                     if has {
-                        translate_item_template_n2o(&mut r, w, target)?;
+                        translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
                     }
                 } else if has {
-                    translate_item_template_n2o(&mut r, w, target)?;
+                    translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
                 } else {
                     w.write_varint(0);
                 }
@@ -1344,7 +1347,7 @@ fn write_component_for_target(
                     w.write_bool(s.is_some());
                     if let Some(bytes) = s {
                         let mut sr = BufReader::new(bytes);
-                        translate_item_template_n2o(&mut sr, w, target)?;
+                        translate_item_template_n2o_with_pack(&mut sr, w, target, pack_opts)?;
                     }
                 }
             } else {
@@ -1703,10 +1706,37 @@ fn write_component_for_target(
     Ok(())
 }
 
+fn write_synthetic_equippable(slot_id: u8, asset: &str, target: Version) -> Vec<u8> {
+    let mut w = BufWriter::with_capacity(64);
+    w.write_varint(i32::from(slot_id));
+    w.write_varint(0);
+    w.write_string("minecraft:item.armor.equip_iron");
+    w.write_bool(false);
+    w.write_bool(true);
+    w.write_string(&format!("{ITEM_PACK_NAMESPACE}:{asset}"));
+    w.write_bool(false); // camera_overlay
+    w.write_bool(false); // allowed_entities
+    w.write_bool(true); // dispensable
+    w.write_bool(true); // swappable
+    w.write_bool(true); // damage_on_hurt
+    if target >= Version::V1_21_5 {
+        w.write_bool(slot_id == 6); // equip_on_interact
+    }
+    if target >= Version::V1_21_6 {
+        w.write_bool(false); // can_be_sheared
+        w.write_varint(0);
+        w.write_string("minecraft:intentionally_empty");
+        w.write_bool(false);
+    }
+    w.into_vec()
+}
+
 fn translate_component_patch_n2o(
     r: &mut BufReader<'_>,
     w: &mut BufWriter,
     target: Version,
+    item_id_26_4: i32,
+    pack_opts: ItemPackOptions,
 ) -> Result<(), CodecError> {
     let add_count = r.read_varint_len("comp_add")?;
     let rem_count = r.read_varint_len("comp_rem")?;
@@ -1715,12 +1745,21 @@ fn translate_component_patch_n2o(
     let mut hide_tooltip_1_21_4 = false;
     let mut hide_additional_1_21_4 = false;
     let mut hidden_tooltip_flags: Vec<i32> = Vec::new();
+    let mut has_item_model = false;
+    let mut has_item_name = false;
+    let mut has_equippable = false;
 
     for _ in 0..add_count {
         let cid = r.read_varint()?;
         let mut tmp = BufWriter::new();
         read_write_component_default(r, &mut tmp, cid)?;
         let bytes = tmp.into_vec();
+        match cid {
+            comp_26_4::ITEM_MODEL => has_item_model = true,
+            comp_26_4::ITEM_NAME | comp_26_4::CUSTOM_NAME => has_item_name = true,
+            comp_26_4::EQUIPPABLE => has_equippable = true,
+            _ => {}
+        }
         if target <= Version::V1_21_4 && cid == comp_26_4::TOOLTIP_DISPLAY {
             let mut tr = BufReader::new(&bytes);
             let _split = tr.read_bool()?;
@@ -1745,6 +1784,12 @@ fn translate_component_patch_n2o(
     let mut removed = Vec::with_capacity(rem_count);
     for _ in 0..rem_count {
         let cid = r.read_varint()?;
+        match cid {
+            comp_26_4::ITEM_MODEL => has_item_model = true,
+            comp_26_4::ITEM_NAME => has_item_name = true,
+            comp_26_4::EQUIPPABLE => has_equippable = true,
+            _ => {}
+        }
         let mapped = mappings::remap_data_component_n2o(cid, target);
         if mapped >= 0 {
             removed.push(mapped);
@@ -1752,7 +1797,7 @@ fn translate_component_patch_n2o(
     }
 
     // Build output added list after filtering unmapped components
-    let mut out_added: Vec<(i32, Vec<u8>)> = Vec::with_capacity(added.len() + 2);
+    let mut out_added: Vec<(i32, Vec<u8>)> = Vec::with_capacity(added.len() + 5);
     for entry in added {
         let mapped = mappings::remap_data_component_n2o(entry.id_26_4, target);
         if mapped >= 0 {
@@ -1762,9 +1807,51 @@ fn translate_component_patch_n2o(
                 &entry.bytes,
                 target,
                 &hidden_tooltip_flags,
+                pack_opts,
                 &mut cbuf,
             )?;
             out_added.push((mapped, cbuf.into_vec()));
+        }
+    }
+
+    if pack_opts.inject_models
+        && let Some(info) = pack::lookup_missing_item(item_id_26_4, target)
+    {
+        if !has_item_model {
+            let mapped_model_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
+            if mapped_model_cid >= 0 {
+                let mut mw = BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
+                mw.write_string(&format!("{ITEM_PACK_NAMESPACE}:{}", info.name));
+                out_added.push((mapped_model_cid, mw.into_vec()));
+            }
+        }
+        if pack_opts.inject_names && !has_item_name {
+            let mapped_name_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_NAME, target);
+            if mapped_name_cid >= 0 {
+                let mut tag = NbtTag::empty_compound();
+                tag.insert(
+                    "translate",
+                    NbtTag::String(format!("{ITEM_PACK_NAMESPACE}.item.{}", info.name)),
+                );
+                tag.insert(
+                    "fallback",
+                    NbtTag::String(pack::display_name_for_item(info.name)),
+                );
+                let mut nw = BufWriter::with_capacity(64);
+                write_nameless(&mut nw, Some(&tag));
+                out_added.push((mapped_name_cid, nw.into_vec()));
+            }
+        }
+        if let Some((slot_id, asset)) = info.worn
+            && !has_equippable
+        {
+            let mapped_eq_cid = mappings::remap_data_component_n2o(comp_26_4::EQUIPPABLE, target);
+            if mapped_eq_cid >= 0 {
+                out_added.push((
+                    mapped_eq_cid,
+                    write_synthetic_equippable(slot_id, asset, target),
+                ));
+            }
         }
     }
 
@@ -1795,6 +1882,16 @@ pub fn translate_slot_n2o(
     w: &mut BufWriter,
     target: Version,
 ) -> Result<(), CodecError> {
+    translate_slot_n2o_with_pack(r, w, target, ItemPackOptions::DISABLED)
+}
+
+/// Translates a 26.4 `Slot` to `target` with optional opt-in newer-item resource pack injection.
+pub fn translate_slot_n2o_with_pack(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    target: Version,
+    pack_opts: ItemPackOptions,
+) -> Result<(), CodecError> {
     let count = r.read_varint()?;
     if count <= 0 {
         w.write_varint(0);
@@ -1803,7 +1900,7 @@ pub fn translate_slot_n2o(
     let item_id = r.read_varint()?;
     let mapped_item = mappings::remap_item_n2o(item_id, target);
     let mut patch_buf = BufWriter::new();
-    translate_component_patch_n2o(r, &mut patch_buf, target)?;
+    translate_component_patch_n2o(r, &mut patch_buf, target, item_id, pack_opts)?;
 
     if mapped_item < 0 {
         w.write_varint(0);
@@ -1823,11 +1920,21 @@ pub fn translate_item_template_n2o(
     w: &mut BufWriter,
     target: Version,
 ) -> Result<(), CodecError> {
+    translate_item_template_n2o_with_pack(r, w, target, ItemPackOptions::DISABLED)
+}
+
+/// Translates a 26.4 `ItemTemplate` to `target` with optional opt-in newer-item pack injection.
+pub fn translate_item_template_n2o_with_pack(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    target: Version,
+    pack_opts: ItemPackOptions,
+) -> Result<(), CodecError> {
     let item_id = r.read_varint()?;
     let count = r.read_varint()?;
     let mapped_item = mappings::remap_item_n2o(item_id, target);
     let mut patch_buf = BufWriter::new();
-    translate_component_patch_n2o(r, &mut patch_buf, target)?;
+    translate_component_patch_n2o(r, &mut patch_buf, target, item_id, pack_opts)?;
 
     let safe_item = if mapped_item >= 0 { mapped_item } else { 1 }; // stone fallback
     if target >= Version::V26_1 {
@@ -1846,14 +1953,23 @@ pub fn translate_opt_item_template_n2o(
     w: &mut BufWriter,
     target: Version,
 ) -> Result<(), CodecError> {
+    translate_opt_item_template_n2o_with_pack(r, w, target, ItemPackOptions::DISABLED)
+}
+
+pub fn translate_opt_item_template_n2o_with_pack(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    target: Version,
+    pack_opts: ItemPackOptions,
+) -> Result<(), CodecError> {
     let present = r.read_bool()?;
     if target >= Version::V26_1 {
         w.write_bool(present);
         if present {
-            translate_item_template_n2o(r, w, target)?;
+            translate_item_template_n2o_with_pack(r, w, target, pack_opts)?;
         }
     } else if present {
-        translate_item_template_n2o(r, w, target)?;
+        translate_item_template_n2o_with_pack(r, w, target, pack_opts)?;
     } else {
         w.write_varint(0);
     }
@@ -1866,14 +1982,31 @@ pub fn translate_item_cost_n2o(
     w: &mut BufWriter,
     target: Version,
 ) -> Result<(), CodecError> {
+    translate_item_cost_n2o_with_pack(r, w, target, ItemPackOptions::DISABLED)
+}
+
+/// Translates a 26.4 `ItemCost` to `target` with optional opt-in newer-item pack injection.
+pub fn translate_item_cost_n2o_with_pack(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    target: Version,
+    pack_opts: ItemPackOptions,
+) -> Result<(), CodecError> {
     let item_id = r.read_varint()?;
     let count = r.read_varint()?;
     let comp_count = r.read_varint_len("item_cost_comps")?;
     let mut comps = Vec::with_capacity(comp_count);
+    let mut has_item_model = false;
+    let mut has_item_name = false;
     for _ in 0..comp_count {
         let cid = r.read_varint()?;
         let mut tmp = BufWriter::new();
         read_write_component_default(r, &mut tmp, cid)?;
+        if cid == comp_26_4::ITEM_MODEL {
+            has_item_model = true;
+        } else if cid == comp_26_4::ITEM_NAME || cid == comp_26_4::CUSTOM_NAME {
+            has_item_name = true;
+        }
         comps.push((cid, tmp.into_vec()));
     }
 
@@ -1881,13 +2014,42 @@ pub fn translate_item_cost_n2o(
     w.write_varint(if mapped_item >= 0 { mapped_item } else { 1 });
     w.write_varint(count);
 
-    let mut out_comps = Vec::with_capacity(comps.len());
+    let mut out_comps = Vec::with_capacity(comps.len() + 2);
     for (cid, bytes) in comps {
         let mapped = mappings::remap_data_component_n2o(cid, target);
         if mapped >= 0 {
             let mut cbuf = BufWriter::new();
-            write_component_for_target(cid, &bytes, target, &[], &mut cbuf)?;
+            write_component_for_target(cid, &bytes, target, &[], pack_opts, &mut cbuf)?;
             out_comps.push((mapped, cbuf.into_vec()));
+        }
+    }
+    if pack_opts.inject_models
+        && let Some(info) = pack::lookup_missing_item(item_id, target)
+    {
+        if !has_item_model {
+            let mapped_model_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
+            if mapped_model_cid >= 0 {
+                let mut mw = BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
+                mw.write_string(&format!("{ITEM_PACK_NAMESPACE}:{}", info.name));
+                out_comps.push((mapped_model_cid, mw.into_vec()));
+            }
+        }
+        if pack_opts.inject_names && !has_item_name {
+            let mapped_name_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_NAME, target);
+            if mapped_name_cid >= 0 {
+                let mut tag = NbtTag::empty_compound();
+                tag.insert(
+                    "translate",
+                    NbtTag::String(format!("{ITEM_PACK_NAMESPACE}.item.{}", info.name)),
+                );
+                tag.insert(
+                    "fallback",
+                    NbtTag::String(pack::display_name_for_item(info.name)),
+                );
+                let mut nw = BufWriter::with_capacity(64);
+                write_nameless(&mut nw, Some(&tag));
+                out_comps.push((mapped_name_cid, nw.into_vec()));
+            }
         }
     }
     w.write_varint(out_comps.len() as i32);
@@ -2001,6 +2163,71 @@ pub fn translate_slot_to_hashed_26_4(
     Ok(())
 }
 
+fn parse_synthetic_item_model(bytes: &[u8]) -> Option<&'static NewerItemInfo> {
+    let mut r = BufReader::new(bytes);
+    let model = r.read_string().ok()?;
+    let bare = model
+        .strip_prefix(ITEM_PACK_NAMESPACE)
+        .and_then(|rest| rest.strip_prefix(':'))?;
+    pack::lookup_newer_item_by_name(bare)
+}
+
+fn is_synthetic_item_name(bytes: &[u8], item_name: &str) -> bool {
+    let mut r = BufReader::new(bytes);
+    let Ok(Some(tag)) = read_nameless(&mut r) else {
+        return false;
+    };
+    tag.get_str("translate")
+        .and_then(|s| s.strip_prefix(ITEM_PACK_NAMESPACE))
+        .and_then(|s| s.strip_prefix(".item."))
+        == Some(item_name)
+}
+
+fn is_synthetic_equippable(bytes: &[u8], asset: &str) -> bool {
+    let mut r = BufReader::new(bytes);
+    let Ok(_slot) = r.read_varint() else {
+        return false;
+    };
+    if skip_sound_event(&mut r).is_err() {
+        return false;
+    }
+    let Ok(has_asset) = r.read_bool() else {
+        return false;
+    };
+    if !has_asset {
+        return false;
+    }
+    let Ok(found) = r.read_string() else {
+        return false;
+    };
+    found
+        .strip_prefix(ITEM_PACK_NAMESPACE)
+        .and_then(|s| s.strip_prefix(':'))
+        == Some(asset)
+}
+
+fn read_equippable_1_21_4(r: &mut BufReader<'_>, w: &mut BufWriter) -> Result<(), CodecError> {
+    w.write_varint(r.read_varint()?);
+    let (sr, sd) = read_sound_event_26_4(r)?;
+    write_sound_event_mapped(w, sr, &sd, Version::V26_3);
+    for _ in 0..2 {
+        let has = r.read_bool()?;
+        w.write_bool(has);
+        if has {
+            w.write_string(&r.read_string()?);
+        }
+    }
+    let has_allowed = r.read_bool()?;
+    w.write_bool(has_allowed);
+    if has_allowed {
+        copy_idset_mapped(r, w, |id| id)?;
+    }
+    for _ in 0..3 {
+        w.write_bool(r.read_bool()?);
+    }
+    Ok(())
+}
+
 /// Translates Serverbound `SET_CREATIVE_MODE_SLOT` item (`1.21.4` `Slot` or `1.21.5+` `LengthPrefixedSlot`)
 /// to 26.4 `LengthPrefixedSlot`.
 pub fn translate_creative_slot_o2n(
@@ -2008,13 +2235,24 @@ pub fn translate_creative_slot_o2n(
     w: &mut BufWriter,
     from: Version,
 ) -> Result<(), CodecError> {
+    translate_creative_slot_o2n_with_pack(r, w, from, false)
+}
+
+/// Translates Serverbound `SET_CREATIVE_MODE_SLOT` to 26.4 `LengthPrefixedSlot`, restoring
+/// newer item IDs and stripping synthetic `pumpkinvia:` components when `restore_pack_items` is set.
+pub fn translate_creative_slot_o2n_with_pack(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    from: Version,
+    restore_pack_items: bool,
+) -> Result<(), CodecError> {
     let count = r.read_varint()?;
     if count <= 0 {
         w.write_varint(0);
         return Ok(());
     }
     let item_id = r.read_varint()?;
-    let mapped_item = mappings::remap_item_o2n(item_id, from);
+    let mut mapped_item = mappings::remap_item_o2n(item_id, from);
     let add_len = r.read_varint_len("creative_add")?;
     let rem_len = r.read_varint_len("creative_rem")?;
 
@@ -2034,7 +2272,10 @@ pub fn translate_creative_slot_o2n(
             }
         } else {
             let mut tmp = BufWriter::new();
-            if mapped_cid >= 0 {
+            if mapped_cid == comp_26_4::EQUIPPABLE {
+                read_equippable_1_21_4(r, &mut tmp)?;
+                added.push((mapped_cid, tmp.into_vec()));
+            } else if mapped_cid >= 0 {
                 read_write_component_default(r, &mut tmp, mapped_cid)?;
                 added.push((mapped_cid, tmp.into_vec()));
             } else if cid == 4 {
@@ -2049,6 +2290,32 @@ pub fn translate_creative_slot_o2n(
         let mapped = mappings::remap_data_component_o2n(cid, from);
         if mapped >= 0 {
             removed.push(mapped);
+        }
+    }
+
+    if restore_pack_items {
+        let restored = added.iter().find_map(|(cid, bytes)| {
+            (*cid == comp_26_4::ITEM_MODEL)
+                .then(|| parse_synthetic_item_model(bytes))
+                .flatten()
+        });
+        if let Some(info) = restored {
+            mapped_item = i32::from(info.id_26_4);
+            added.retain(|(cid, bytes)| {
+                if *cid == comp_26_4::ITEM_MODEL && parse_synthetic_item_model(bytes).is_some() {
+                    return false;
+                }
+                if *cid == comp_26_4::ITEM_NAME && is_synthetic_item_name(bytes, info.name) {
+                    return false;
+                }
+                if let Some((_, asset)) = info.worn
+                    && *cid == comp_26_4::EQUIPPABLE
+                    && is_synthetic_equippable(bytes, asset)
+                {
+                    return false;
+                }
+                true
+            });
         }
     }
 

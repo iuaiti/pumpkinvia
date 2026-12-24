@@ -2,6 +2,7 @@ use crate::codec::{BufReader, BufWriter, CodecError};
 use crate::generated::packets::sb_play;
 use crate::items;
 use crate::mappings;
+use crate::pack;
 use crate::state::{ConnState, PacketAction, Version};
 
 /// Vanilla 26.4.1 `game_rule` registry order (`id` = slice index).
@@ -145,7 +146,10 @@ pub fn translate_serverbound(
         sb_play::CUSTOM_PAYLOAD if mod_list_exceeds_26_4_1_caps(payload) => {
             Ok(PacketAction::Cancel { extras: Vec::new() })
         }
-        sb_play::SET_CREATIVE_MODE_SLOT => translate_creative_slot(target_id, payload, from),
+        sb_play::RESOURCE_PACK => translate_resource_pack_response(packet_id, target_id, payload, conn),
+        sb_play::SET_CREATIVE_MODE_SLOT => {
+            translate_creative_slot(target_id, payload, from, conn.item_pack.is_some())
+        }
         sb_play::SET_GAME_RULE => translate_set_game_rule(target_id, payload),
         sb_play::DEBUG_SUBSCRIPTION_REQUEST => {
             translate_debug_subscription(packet_id, target_id, payload, from)
@@ -458,15 +462,36 @@ fn translate_container_click(
     })
 }
 
+fn translate_resource_pack_response(
+    orig_id: i32,
+    target_id: i32,
+    payload: &[u8],
+    conn: &mut ConnState,
+) -> Result<PacketAction, CodecError> {
+    if let Some(pack_info) = &conn.item_pack {
+        let mut r = BufReader::new(payload);
+        if let Ok(uuid) = r.read_uuid()
+            && uuid == pack_info.uuid
+        {
+            if let Ok(status) = r.read_varint() {
+                conn.item_pack_declined = pack::is_pack_declined_status(status);
+            }
+            return Ok(PacketAction::Cancel { extras: Vec::new() });
+        }
+    }
+    Ok(pass_or_id_only(orig_id, target_id, payload))
+}
+
 fn translate_creative_slot(
     target_id: i32,
     payload: &[u8],
     from: Version,
+    restore_pack_items: bool,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_i16(r.read_i16()?);
-    items::translate_creative_slot_o2n(&mut r, &mut w, from)?;
+    items::translate_creative_slot_o2n_with_pack(&mut r, &mut w, from, restore_pack_items)?;
     Ok(PacketAction::Rewrite {
         packet_id: target_id,
         payload: w.into_vec(),

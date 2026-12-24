@@ -13,10 +13,10 @@ use pumpkinvia_core::items;
 use pumpkinvia_core::mappings;
 use pumpkinvia_core::nbt::{NbtTag, nbt_to_text_json, read_nameless, write_nameless};
 use pumpkinvia_core::{
-    ConnDiag, ConnRegistry, FaultAnnouncement, PacketAction, PacketBound, PacketState,
-    PrePlayState, Version, packet_name, translate_play_clientbound, translate_play_serverbound,
-    translate_preplay_clientbound, translate_preplay_clientbound_tracked,
-    translate_preplay_serverbound,
+    ConnDiag, ConnRegistry, DEFAULT_CONFIG_TOML, FaultAnnouncement, PacketAction, PacketBound,
+    PacketState, PrePlayState, ResourcePackConfig, Version, packet_name,
+    translate_play_clientbound, translate_play_serverbound, translate_preplay_clientbound,
+    translate_preplay_clientbound_tracked, translate_preplay_serverbound,
 };
 
 #[test]
@@ -2514,4 +2514,348 @@ fn diagnostics_bounded_rate_limiting_and_summary() {
     assert!(json.contains("\"kind\":\"summary\""));
     assert!(json.contains("\"name\":\"login_finished\""));
     assert!(reg.remove_with_summary(940).is_none());
+}
+
+fn build_container_slot_26_4(item_id: i32, add_components: &[(i32, &[u8])]) -> Vec<u8> {
+    let mut w = BufWriter::new();
+    w.write_varint(0); // window_id
+    w.write_varint(1); // state_id
+    w.write_i16(36); // hotbar slot 0
+    w.write_varint(1); // count
+    w.write_varint(item_id);
+    w.write_varint(add_components.len() as i32);
+    w.write_varint(0); // removed
+    for &(cid, bytes) in add_components {
+        w.write_varint(cid);
+        w.write_bytes(bytes);
+    }
+    w.into_vec()
+}
+
+#[test]
+fn item_resource_pack_opt_in_delivery_injection_and_roundtrip() {
+    // 1) Default config is disabled and produces zero pack delivery or item injections
+    let default_cfg = ResourcePackConfig::from_toml(DEFAULT_CONFIG_TOML).unwrap();
+    assert!(!default_cfg.enabled);
+    for v in Version::ALL {
+        assert!(default_cfg.resolve_for(v).is_none());
+    }
+
+    let disabled_reg = ConnRegistry::new();
+    let login_payload = build_login_26_4_payload(42);
+    let PacketAction::Rewrite { extras, .. } = translate_play_clientbound(
+        &disabled_reg,
+        950,
+        Version::V1_21_4,
+        cb_play::LOGIN,
+        &login_payload,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite for disabled LOGIN");
+    };
+    assert!(extras.is_empty());
+
+    // copper_sword = 1053 in 26.4 (added in 1.21.9)
+    let copper_sword_slot = build_container_slot_26_4(1053, &[]);
+    let PacketAction::Rewrite { payload, .. } = translate_play_clientbound(
+        &disabled_reg,
+        950,
+        Version::V1_21_4,
+        cb_play::CONTAINER_SET_SLOT,
+        &copper_sword_slot,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite for disabled slot");
+    };
+    let mut r = BufReader::new(&payload);
+    assert_eq!(r.read_varint().unwrap(), 0);
+    assert_eq!(r.read_varint().unwrap(), 1);
+    assert_eq!(r.read_i16().unwrap(), 36);
+    assert_eq!(r.read_varint().unwrap(), 1); // count
+    let _mapped_item = r.read_varint().unwrap();
+    assert_eq!(r.read_varint().unwrap(), 0); // 0 added components when disabled
+    assert_eq!(r.read_varint().unwrap(), 0);
+    assert_eq!(r.remaining(), 0);
+
+    // 2) TOML parser supports templates, per-version overrides, and rejects invalid SHA-1 / keys
+    let parsed = ResourcePackConfig::from_toml(
+        r#"
+[resource_pack]
+enabled = true
+url = "https://cdn.example/items-{version}-{protocol}.zip"
+sha1 = "0123456789ABCDEF0123456789abcdef01234567"
+forced = true
+prompt = "Load newer item textures?"
+inject_item_names = true
+
+[resource_pack.versions."1.21.4"]
+url = "https://cdn.example/override-1214.zip"
+sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+"#,
+    )
+    .unwrap();
+    assert!(parsed.enabled);
+    assert!(parsed.resolve_for(Version::V26_4).is_none());
+    let pack_1214 = parsed.resolve_for(Version::V1_21_4).unwrap();
+    assert_eq!(pack_1214.url, "https://cdn.example/override-1214.zip");
+    assert_eq!(pack_1214.sha1, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let pack_12111 = parsed.resolve_for(Version::V1_21_11).unwrap();
+    assert_eq!(
+        pack_12111.url,
+        "https://cdn.example/items-1.21.11-774.zip"
+    );
+    assert_eq!(pack_12111.sha1, "0123456789abcdef0123456789abcdef01234567");
+    assert!(ResourcePackConfig::from_toml("[resource_pack]\nsha1 = \"bad\"").is_err());
+    assert!(ResourcePackConfig::from_toml("[resource_pack]\nnope = true").is_err());
+
+    // 3) Enabled pack pushes RESOURCE_PACK_PUSH on LOGIN for 1.21.4..=26.3, not 26.4
+    let reg = ConnRegistry::with_resource_pack(parsed);
+    for v in Version::ALL {
+        let cid = 960 + v.index() as u64;
+        let act = translate_play_clientbound(&reg, cid, v, cb_play::LOGIN, &login_payload).unwrap();
+        if v == Version::V26_4 {
+            assert_eq!(act, PacketAction::Pass);
+            continue;
+        }
+        let PacketAction::Rewrite { extras, .. } = act else {
+            panic!("expected Rewrite for {v:?} LOGIN");
+        };
+        assert_eq!(extras.len(), 1);
+        assert_eq!(
+            extras[0].packet_id,
+            mappings::remap_cb_play(cb_play::RESOURCE_PACK_PUSH, v).unwrap()
+        );
+        let mut pr = BufReader::new(&extras[0].payload);
+        let uuid = pr.read_uuid().unwrap();
+        assert_eq!(uuid[6] >> 4, 5); // UUID v5
+        assert!(!pr.read_string().unwrap().is_empty());
+        assert_eq!(pr.read_string().unwrap().len(), 40);
+        assert!(pr.read_bool().unwrap()); // forced
+        assert!(pr.read_bool().unwrap()); // has_prompt
+        let prompt_nbt = read_nameless(&mut pr).unwrap().unwrap();
+        assert_eq!(
+            prompt_nbt.get_str("text"),
+            Some("Load newer item textures?")
+        );
+        assert_eq!(pr.remaining(), 0);
+    }
+
+    // 4) copper_sword (1053) injects item_model + item_name on 1.21.4, NOT on 1.21.9+
+    let PacketAction::Rewrite { payload: cs_1214, .. } = translate_play_clientbound(
+        &reg,
+        960,
+        Version::V1_21_4,
+        cb_play::CONTAINER_SET_SLOT,
+        &copper_sword_slot,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite");
+    };
+    let mut r = BufReader::new(&cs_1214);
+    assert_eq!(r.read_varint().unwrap(), 0);
+    assert_eq!(r.read_varint().unwrap(), 1);
+    assert_eq!(r.read_i16().unwrap(), 36);
+    assert_eq!(r.read_varint().unwrap(), 1);
+    let _standin = r.read_varint().unwrap();
+    assert_eq!(r.read_varint().unwrap(), 2); // item_model + item_name
+    assert_eq!(r.read_varint().unwrap(), 0);
+    assert_eq!(r.read_varint().unwrap(), 7); // 1.21.4 ITEM_MODEL
+    assert_eq!(r.read_string().unwrap(), "pumpkinvia:copper_sword");
+    assert_eq!(r.read_varint().unwrap(), 6); // 1.21.4 ITEM_NAME
+    let name_tag = read_nameless(&mut r).unwrap().unwrap();
+    assert_eq!(
+        name_tag.get_str("translate"),
+        Some("pumpkinvia.item.copper_sword")
+    );
+    assert_eq!(name_tag.get_str("fallback"), Some("Copper Sword"));
+    assert_eq!(r.remaining(), 0);
+
+    // On 1.21.9, copper_sword exists natively -> 0 components injected
+    let PacketAction::Rewrite { payload: cs_1219, .. } = translate_play_clientbound(
+        &reg,
+        964,
+        Version::V1_21_9,
+        cb_play::CONTAINER_SET_SLOT,
+        &copper_sword_slot,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite");
+    };
+    let mut r9 = BufReader::new(&cs_1219);
+    let _ = (
+        r9.read_varint().unwrap(),
+        r9.read_varint().unwrap(),
+        r9.read_i16().unwrap(),
+        r9.read_varint().unwrap(),
+        r9.read_varint().unwrap(),
+    );
+    assert_eq!(r9.read_varint().unwrap(), 0); // native item untouched
+
+    // 5) copper_helmet (1095) injects item_model + item_name + equippable on 1.21.6
+    let copper_helmet_slot = build_container_slot_26_4(1095, &[]);
+    let PacketAction::Rewrite { payload: ch_1216, .. } = translate_play_clientbound(
+        &reg,
+        962,
+        Version::V1_21_6,
+        cb_play::CONTAINER_SET_SLOT,
+        &copper_helmet_slot,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite");
+    };
+    let mut r6 = BufReader::new(&ch_1216);
+    let _ = (
+        r6.read_varint().unwrap(),
+        r6.read_varint().unwrap(),
+        r6.read_i16().unwrap(),
+        r6.read_varint().unwrap(),
+        r6.read_varint().unwrap(),
+    );
+    assert_eq!(r6.read_varint().unwrap(), 3); // item_model + item_name + equippable
+    assert_eq!(r6.read_varint().unwrap(), 0);
+    assert_eq!(r6.read_varint().unwrap(), 7);
+    assert_eq!(r6.read_string().unwrap(), "pumpkinvia:copper_helmet");
+    assert_eq!(r6.read_varint().unwrap(), 6);
+    let _ = read_nameless(&mut r6).unwrap();
+    assert_eq!(r6.read_varint().unwrap(), 24); // 1.21.6 EQUIPPABLE
+    assert_eq!(r6.read_varint().unwrap(), 4); // HEAD slot
+    assert_eq!(r6.read_varint().unwrap(), 0); // inline sound
+    assert_eq!(r6.read_string().unwrap(), "minecraft:item.armor.equip_iron");
+    assert!(!r6.read_bool().unwrap()); // no range
+    assert!(r6.read_bool().unwrap()); // has asset_id
+    assert_eq!(r6.read_string().unwrap(), "pumpkinvia:copper");
+
+    // 6) Explicit server ITEM_MODEL & CUSTOM_NAME are preserved, never overwritten
+    let mut custom_model = BufWriter::new();
+    custom_model.write_string("myserver:custom_blade");
+    let mut custom_name = BufWriter::new();
+    let mut cn_tag = NbtTag::empty_compound();
+    cn_tag.insert("text", NbtTag::String("Excalibur".to_owned()));
+    write_nameless(&mut custom_name, Some(&cn_tag));
+    let explicit_slot = build_container_slot_26_4(
+        1053,
+        &[
+            (comp_26_4::ITEM_MODEL, custom_model.as_slice()),
+            (comp_26_4::CUSTOM_NAME, custom_name.as_slice()),
+        ],
+    );
+    let PacketAction::Rewrite { payload: exp_out, .. } = translate_play_clientbound(
+        &reg,
+        960,
+        Version::V1_21_4,
+        cb_play::CONTAINER_SET_SLOT,
+        &explicit_slot,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite");
+    };
+    let mut re = BufReader::new(&exp_out);
+    let _ = (
+        re.read_varint().unwrap(),
+        re.read_varint().unwrap(),
+        re.read_i16().unwrap(),
+        re.read_varint().unwrap(),
+        re.read_varint().unwrap(),
+    );
+    assert_eq!(re.read_varint().unwrap(), 2); // only server's 2 components, nothing injected
+    assert_eq!(re.read_varint().unwrap(), 0);
+    assert_eq!(re.read_varint().unwrap(), 7);
+    assert_eq!(re.read_string().unwrap(), "myserver:custom_blade");
+
+    // 7) Serverbound RESOURCE_PACK cancels our UUID & stops injection on DECLINED; passes other UUIDs
+    let mut other_rp = BufWriter::new();
+    other_rp.write_bytes(&[0x99u8; 16]);
+    other_rp.write_varint(0);
+    let sb_rp_1214 = 47; // 1.21.4 SB_PLAY RESOURCE_PACK -> host 50
+    let other_act =
+        translate_play_serverbound(&reg, 960, Version::V1_21_4, sb_rp_1214, other_rp.as_slice())
+            .unwrap();
+    assert!(matches!(
+        other_act,
+        PacketAction::Rewrite {
+            packet_id: sb_play::RESOURCE_PACK,
+            ..
+        }
+    ));
+
+    let mut decline_rp = BufWriter::new();
+    decline_rp.write_bytes(&pack_1214.uuid);
+    decline_rp.write_varint(1); // DECLINED
+    assert_eq!(
+        translate_play_serverbound(
+            &reg,
+            960,
+            Version::V1_21_4,
+            sb_rp_1214,
+            decline_rp.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Cancel { extras: Vec::new() }
+    );
+    // After decline, new slots no longer inject synthetic components
+    let PacketAction::Rewrite { payload: after_decline, .. } = translate_play_clientbound(
+        &reg,
+        960,
+        Version::V1_21_4,
+        cb_play::CONTAINER_SET_SLOT,
+        &copper_sword_slot,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite");
+    };
+    let mut rd = BufReader::new(&after_decline);
+    let _ = (
+        rd.read_varint().unwrap(),
+        rd.read_varint().unwrap(),
+        rd.read_i16().unwrap(),
+        rd.read_varint().unwrap(),
+        rd.read_varint().unwrap(),
+    );
+    assert_eq!(rd.read_varint().unwrap(), 0);
+
+    // 8) Creative slot roundtrip on 1.21.6 restores copper_helmet (1095) and strips synthetic comps
+    let mut model_bytes = BufWriter::new();
+    model_bytes.write_string("pumpkinvia:copper_helmet");
+    let mut name_bytes = BufWriter::new();
+    let mut syn_name = NbtTag::empty_compound();
+    syn_name.insert(
+        "translate",
+        NbtTag::String("pumpkinvia.item.copper_helmet".to_owned()),
+    );
+    syn_name.insert("fallback", NbtTag::String("Copper Helmet".to_owned()));
+    write_nameless(&mut name_bytes, Some(&syn_name));
+    let mut creative_in = BufWriter::new();
+    creative_in.write_i16(36); // slot
+    creative_in.write_varint(1); // count
+    creative_in.write_varint(1); // stand-in item id
+    creative_in.write_varint(2); // add_len
+    creative_in.write_varint(0); // rem_len
+    creative_in.write_varint(7); // 1.21.6 ITEM_MODEL
+    creative_in.write_byte_array(model_bytes.as_slice());
+    creative_in.write_varint(6); // 1.21.6 ITEM_NAME
+    creative_in.write_byte_array(name_bytes.as_slice());
+
+    let sb_creative_1216 = 55; // 1.21.6 SB_PLAY SET_CREATIVE_MODE_SLOT -> host 57
+    let PacketAction::Rewrite {
+        packet_id: cr_id,
+        payload: cr_out,
+        ..
+    } = translate_play_serverbound(
+        &reg,
+        962,
+        Version::V1_21_6,
+        sb_creative_1216,
+        creative_in.as_slice(),
+    )
+    .unwrap() else {
+        panic!("expected Rewrite for creative roundtrip");
+    };
+    assert_eq!(cr_id, sb_play::SET_CREATIVE_MODE_SLOT);
+    let mut rc = BufReader::new(&cr_out);
+    assert_eq!(rc.read_i16().unwrap(), 36);
+    assert_eq!(rc.read_varint().unwrap(), 1); // count
+    assert_eq!(rc.read_varint().unwrap(), 1095); // restored copper_helmet ID!
+    assert_eq!(rc.read_varint().unwrap(), 0); // synthetic components stripped!
+    assert_eq!(rc.read_varint().unwrap(), 0);
+    assert_eq!(rc.remaining(), 0);
 }

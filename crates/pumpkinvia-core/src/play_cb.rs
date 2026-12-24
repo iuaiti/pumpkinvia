@@ -1,6 +1,7 @@
 use crate::chunks;
 use crate::codec::{BufReader, BufWriter, CodecError, convert_bitset_26_3_to_legacy};
 use crate::config;
+use crate::diag::PacketState;
 use crate::entities;
 use crate::generated::ids::{arg_26_4, entity_26_4};
 use crate::generated::packets::cb_play;
@@ -8,6 +9,7 @@ use crate::generated::tags::REMOVED_REGISTRIES;
 use crate::items;
 use crate::mappings;
 use crate::nbt::{read_nameless, write_nameless};
+use crate::pack::{self, ItemPackOptions};
 use crate::particles;
 use crate::state::{ConnState, PacketAction, Version};
 use crate::text;
@@ -87,7 +89,12 @@ pub fn translate_clientbound(
         cb_play::LEVEL_PARTICLES => {
             let mut r = BufReader::new(payload);
             let mut w = BufWriter::with_capacity(payload.len());
-            particles::translate_level_particles(&mut r, &mut w, target)?;
+            particles::translate_level_particles_with_pack(
+                &mut r,
+                &mut w,
+                target,
+                conn.item_pack_options(),
+            )?;
             Ok(PacketAction::Rewrite {
                 packet_id: mapped_id,
                 payload: w.into_vec(),
@@ -113,16 +120,32 @@ pub fn translate_clientbound(
         cb_play::CONTAINER_CLOSE => translate_container_close(mapped_id, payload, conn),
         cb_play::CONTAINER_SET_DATA => translate_container_set_data(mapped_id, payload, conn),
         cb_play::CONTAINER_SET_CONTENT => {
-            translate_container_set_content(mapped_id, payload, target)
+            translate_container_set_content(mapped_id, payload, target, conn.item_pack_options())
         }
-        cb_play::CONTAINER_SET_SLOT => translate_container_set_slot(mapped_id, payload, target),
-        cb_play::SET_CURSOR_ITEM => translate_single_slot(mapped_id, payload, target),
-        cb_play::SET_PLAYER_INVENTORY => translate_set_player_inventory(mapped_id, payload, target),
-        cb_play::MERCHANT_OFFERS => translate_merchant_offers(mapped_id, payload, target),
-        cb_play::UPDATE_RECIPES => translate_update_recipes(mapped_id, payload, target),
-        cb_play::RECIPE_BOOK_ADD => translate_recipe_book_add(mapped_id, payload, target),
-        cb_play::PLACE_GHOST_RECIPE => translate_place_ghost_recipe(mapped_id, payload, target),
-        cb_play::UPDATE_ADVANCEMENTS => translate_update_advancements(mapped_id, payload, target),
+        cb_play::CONTAINER_SET_SLOT => {
+            translate_container_set_slot(mapped_id, payload, target, conn.item_pack_options())
+        }
+        cb_play::SET_CURSOR_ITEM => {
+            translate_single_slot(mapped_id, payload, target, conn.item_pack_options())
+        }
+        cb_play::SET_PLAYER_INVENTORY => {
+            translate_set_player_inventory(mapped_id, payload, target, conn.item_pack_options())
+        }
+        cb_play::MERCHANT_OFFERS => {
+            translate_merchant_offers(mapped_id, payload, target, conn.item_pack_options())
+        }
+        cb_play::UPDATE_RECIPES => {
+            translate_update_recipes(mapped_id, payload, target, conn.item_pack_options())
+        }
+        cb_play::RECIPE_BOOK_ADD => {
+            translate_recipe_book_add(mapped_id, payload, target, conn.item_pack_options())
+        }
+        cb_play::PLACE_GHOST_RECIPE => {
+            translate_place_ghost_recipe(mapped_id, payload, target, conn.item_pack_options())
+        }
+        cb_play::UPDATE_ADVANCEMENTS => {
+            translate_update_advancements(mapped_id, payload, target, conn.item_pack_options())
+        }
         cb_play::AWARD_STATS => translate_award_stats(mapped_id, payload, target),
         cb_play::COOLDOWN => translate_cooldown(mapped_id, payload, target),
         cb_play::PLAYER_CHAT => translate_player_chat(mapped_id, payload, target),
@@ -254,7 +277,19 @@ fn translate_login(
     }
     w.write_bool(r.read_bool()?); // enforce_secure_chat
 
-    Ok(rewrite_bytes(mapped_id, w))
+    let mut extras = Vec::new();
+    if let Some(pack_info) = &conn.item_pack
+        && let Some(push_pkt) =
+            pack::build_resource_pack_push_extra(target, PacketState::Play, pack_info)
+    {
+        extras.push(push_pkt);
+    }
+
+    Ok(PacketAction::Rewrite {
+        packet_id: mapped_id,
+        payload: w.into_vec(),
+        extras,
+    })
 }
 
 fn translate_respawn(
@@ -770,6 +805,7 @@ fn translate_container_set_content(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
@@ -778,9 +814,9 @@ fn translate_container_set_content(
     let count = r.read_varint_len("container_slots")?;
     w.write_varint(count as i32);
     for _ in 0..count {
-        items::translate_slot_n2o(&mut r, &mut w, target)?;
+        items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
     }
-    items::translate_slot_n2o(&mut r, &mut w, target)?; // carried_item
+    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?; // carried_item
     Ok(rewrite_bytes(mapped_id, w))
 }
 
@@ -788,13 +824,14 @@ fn translate_container_set_slot(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(r.read_varint()?); // window_id
     w.write_varint(r.read_varint()?); // state_id
     w.write_i16(r.read_i16()?); // slot
-    items::translate_slot_n2o(&mut r, &mut w, target)?;
+    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
     Ok(rewrite_bytes(mapped_id, w))
 }
 
@@ -802,10 +839,11 @@ fn translate_single_slot(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
-    items::translate_slot_n2o(&mut r, &mut w, target)?;
+    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
     Ok(rewrite_bytes(mapped_id, w))
 }
 
@@ -813,11 +851,12 @@ fn translate_set_player_inventory(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(r.read_varint()?); // slot
-    items::translate_slot_n2o(&mut r, &mut w, target)?;
+    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
     Ok(rewrite_bytes(mapped_id, w))
 }
 
@@ -825,6 +864,7 @@ fn translate_merchant_offers(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
@@ -832,12 +872,12 @@ fn translate_merchant_offers(
     let count = r.read_varint_len("merchant_offers")?;
     w.write_varint(count as i32);
     for _ in 0..count {
-        items::translate_item_cost_n2o(&mut r, &mut w, target)?;
-        items::translate_slot_n2o(&mut r, &mut w, target)?;
+        items::translate_item_cost_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
+        items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
         let has_b = r.read_bool()?;
         w.write_bool(has_b);
         if has_b {
-            items::translate_item_cost_n2o(&mut r, &mut w, target)?;
+            items::translate_item_cost_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
         }
         w.write_bool(r.read_bool()?); // out_of_stock
         w.write_i32(r.read_i32()?); // uses
@@ -886,13 +926,14 @@ fn translate_item_holderset(
 
 fn skip_slot_display(r: &mut BufReader<'_>, target: Version) -> Result<(), CodecError> {
     let mut sink = BufWriter::new();
-    translate_slot_display(r, &mut sink, target)
+    translate_slot_display(r, &mut sink, target, ItemPackOptions::DISABLED)
 }
 
 fn translate_slot_display(
     r: &mut BufReader<'_>,
     w: &mut BufWriter,
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<(), CodecError> {
     // 26.4 slot_display IDs:
     // 0: empty, 1: any_fuel, 2: with_any_potion, 3: only_with_component, 4: item,
@@ -954,11 +995,11 @@ fn translate_slot_display(
         }
         2 => {
             w.write_varint(mapped);
-            translate_slot_display(r, w, target)?;
+            translate_slot_display(r, w, target, pack_opts)?;
         }
         3 => {
             w.write_varint(mapped);
-            translate_slot_display(r, w, target)?;
+            translate_slot_display(r, w, target, pack_opts)?;
             let cid = r.read_varint()?;
             let mapped_cid = mappings::remap_data_component_n2o(cid, target);
             w.write_varint(if mapped_cid >= 0 { mapped_cid } else { 0 });
@@ -971,7 +1012,7 @@ fn translate_slot_display(
         }
         5 => {
             w.write_varint(mapped);
-            items::translate_item_template_n2o(r, w, target)?;
+            items::translate_item_template_n2o_with_pack(r, w, target, pack_opts)?;
         }
         6 => {
             let raw = r.read_varint()?;
@@ -1022,13 +1063,13 @@ fn translate_slot_display(
         }
         7 | 9 => {
             w.write_varint(mapped);
-            translate_slot_display(r, w, target)?;
-            translate_slot_display(r, w, target)?;
+            translate_slot_display(r, w, target, pack_opts)?;
+            translate_slot_display(r, w, target, pack_opts)?;
         }
         8 => {
             w.write_varint(mapped);
-            translate_slot_display(r, w, target)?; // base
-            translate_slot_display(r, w, target)?; // material
+            translate_slot_display(r, w, target, pack_opts)?; // base
+            translate_slot_display(r, w, target, pack_opts)?; // material
             // Pattern: 26.4 -> 1.21.5 expects Holder<TrimPattern>; 1.21.4 expects SlotDisplay(0)
             let raw_pat = r.read_varint()?;
             if target <= Version::V1_21_4 {
@@ -1057,7 +1098,7 @@ fn translate_slot_display(
             let len = r.read_varint_len("sd_composite")?;
             w.write_varint(len as i32);
             for _ in 0..len {
-                translate_slot_display(r, w, target)?;
+                translate_slot_display(r, w, target, pack_opts)?;
             }
         }
         _ => {
@@ -1071,6 +1112,7 @@ fn translate_recipe_display(
     r: &mut BufReader<'_>,
     w: &mut BufWriter,
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<(), CodecError> {
     let ty = r.read_varint()?;
     w.write_varint(ty);
@@ -1079,10 +1121,10 @@ fn translate_recipe_display(
             let count = r.read_varint_len("recipe_shapeless_ings")?;
             w.write_varint(count as i32);
             for _ in 0..count {
-                translate_slot_display(r, w, target)?;
+                translate_slot_display(r, w, target, pack_opts)?;
             }
-            translate_slot_display(r, w, target)?; // result
-            translate_slot_display(r, w, target)?; // station
+            translate_slot_display(r, w, target, pack_opts)?; // result
+            translate_slot_display(r, w, target, pack_opts)?; // station
         }
         1 => {
             w.write_varint(r.read_varint()?); // width
@@ -1090,27 +1132,27 @@ fn translate_recipe_display(
             let count = r.read_varint_len("recipe_shaped_ings")?;
             w.write_varint(count as i32);
             for _ in 0..count {
-                translate_slot_display(r, w, target)?;
+                translate_slot_display(r, w, target, pack_opts)?;
             }
-            translate_slot_display(r, w, target)?; // result
-            translate_slot_display(r, w, target)?; // station
+            translate_slot_display(r, w, target, pack_opts)?; // result
+            translate_slot_display(r, w, target, pack_opts)?; // station
         }
         2 => {
-            translate_slot_display(r, w, target)?; // ingredient
-            translate_slot_display(r, w, target)?; // fuel
-            translate_slot_display(r, w, target)?; // result
-            translate_slot_display(r, w, target)?; // station
+            translate_slot_display(r, w, target, pack_opts)?; // ingredient
+            translate_slot_display(r, w, target, pack_opts)?; // fuel
+            translate_slot_display(r, w, target, pack_opts)?; // result
+            translate_slot_display(r, w, target, pack_opts)?; // station
             w.write_varint(r.read_varint()?); // duration
             w.write_f32(r.read_f32()?); // experience
         }
         3 => {
-            translate_slot_display(r, w, target)?; // input
-            translate_slot_display(r, w, target)?; // result
-            translate_slot_display(r, w, target)?; // station
+            translate_slot_display(r, w, target, pack_opts)?; // input
+            translate_slot_display(r, w, target, pack_opts)?; // result
+            translate_slot_display(r, w, target, pack_opts)?; // station
         }
         4 => {
             for _ in 0..5 {
-                translate_slot_display(r, w, target)?;
+                translate_slot_display(r, w, target, pack_opts)?;
             }
         }
         _ => {}
@@ -1122,6 +1164,7 @@ fn translate_update_recipes(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
@@ -1148,7 +1191,7 @@ fn translate_update_recipes(
     w.write_varint(sc_count as i32);
     for _ in 0..sc_count {
         translate_item_holderset(&mut r, &mut w, target)?;
-        translate_slot_display(&mut r, &mut w, target)?;
+        translate_slot_display(&mut r, &mut w, target, pack_opts)?;
     }
 
     Ok(rewrite_bytes(mapped_id, w))
@@ -1158,6 +1201,7 @@ fn translate_recipe_book_add(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
@@ -1166,7 +1210,7 @@ fn translate_recipe_book_add(
     w.write_varint(count as i32);
     for _ in 0..count {
         w.write_varint(r.read_varint()?); // display_id
-        translate_recipe_display(&mut r, &mut w, target)?;
+        translate_recipe_display(&mut r, &mut w, target, pack_opts)?;
         w.write_varint(r.read_varint()?); // optional group_id
         w.write_varint(r.read_varint()?); // category
         let has_ings = r.read_bool()?;
@@ -1188,11 +1232,12 @@ fn translate_place_ghost_recipe(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(r.read_varint()?); // container_id
-    translate_recipe_display(&mut r, &mut w, target)?;
+    translate_recipe_display(&mut r, &mut w, target, pack_opts)?;
     Ok(rewrite_bytes(mapped_id, w))
 }
 
@@ -1200,6 +1245,7 @@ fn translate_update_advancements(
     mapped_id: i32,
     payload: &[u8],
     target: Version,
+    pack_opts: ItemPackOptions,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
@@ -1221,7 +1267,7 @@ fn translate_update_advancements(
         if has_display {
             text::rewrite_text_component_wire(&mut r, &mut display_buf, target)?;
             text::rewrite_text_component_wire(&mut r, &mut display_buf, target)?;
-            items::translate_item_template_n2o(&mut r, &mut display_buf, target)?;
+            items::translate_item_template_n2o_with_pack(&mut r, &mut display_buf, target, pack_opts)?;
             display_buf.write_varint(r.read_varint()?); // frame_type
             let flags = r.read_i32()?;
             display_buf.write_i32(flags);

@@ -706,13 +706,66 @@ function main () {
     console.error('[FAIL] negative fault-reporting test failed:', badRes.status, badJson)
   }
 
+  // Opt-in newer-item resource pack sweep: validates RESOURCE_PACK_PUSH + injected
+  // item_model, item_name, and worn equippable components against real minecraft-data ProtoDef!
+  const packPlayStream = Buffer.concat([
+    // 51: login (triggers extra RESOURCE_PACK_PUSH on 1.21.4..=26.3)
+    framePacket(51, new Buf()
+      .i32(42).bool(false).varint(1).str('minecraft:overworld')
+      .varint(20).varint(10).varint(10).bool(false).bool(true).bool(false)
+      .varint(0).str('minecraft:overworld').varint(0).varint(0)
+      .bool(false).bool(false).varint(0).varint(63).bool(false).bool(false)
+      .toBuffer()),
+    // 21: container_set_slot with copper_sword (1053), copper_helmet (1095), wooden_spear (1472), ice_crystal (1597)
+    framePacket(21, new Buf().varint(0).varint(1).i16(36).varint(1).varint(1053).varint(0).varint(0).toBuffer()),
+    framePacket(21, new Buf().varint(0).varint(2).i16(5).varint(1).varint(1095).varint(0).varint(0).toBuffer()),
+    framePacket(21, new Buf().varint(0).varint(3).i16(37).varint(1).varint(1472).varint(0).varint(0).toBuffer()),
+    framePacket(21, new Buf().varint(0).varint(4).i16(38).varint(1).varint(1597).varint(0).varint(0).toBuffer()),
+    // 105: set_equipment with copper_helmet (1095) in head slot (5)
+    framePacket(105, new Buf().varint(42).u8(5).varint(1).varint(1095).varint(0).varint(0).toBuffer())
+  ])
+
+  let packCheckedTotal = 0
+  for (const v of VERSIONS) {
+    const packRes = runXlate(
+      [
+        '--client', String(v.proto),
+        '--state', 'play',
+        '--bound', 'clientbound',
+        '--item-pack-url', 'https://example.com/pumpkinvia-items.zip',
+        '--item-pack-sha1', '0123456789abcdef0123456789abcdef01234567',
+        '--item-pack-prompt', 'Load newer items?',
+        '--diagnostics'
+      ],
+      packPlayStream
+    )
+    const scanned = scanFrames(packRes.stdout)
+    const expectedFrames = v.proto === 778 ? 6 : 7 // +1 RESOURCE_PACK_PUSH extra on <= 26.3
+    if (packRes.status !== 0 || scanned.error || scanned.frames.length !== expectedFrames) {
+      totalFailures++
+      console.error(`[FAIL] item-pack ${v.label} (${v.proto}) status=${packRes.status} frames=${scanned.frames.length} expected=${expectedFrames}`, packRes.stderr)
+      continue
+    }
+    if (v.mcData) {
+      for (let i = 0; i < scanned.frames.length; i++) {
+        const r = parsePacket(v.mcData, 'play', 'clientbound', scanned.frames[i].payload)
+        packCheckedTotal++
+        if (!r.ok) {
+          totalFailures++
+          console.error(`[FAIL] item-pack ProtoDef ${v.label} frame[${i}] id=${r.id} (${r.name ?? '?'}): ${r.error}`)
+        }
+      }
+    }
+  }
+
   console.log('\nPumpkinVia Schema-Check Results (Login / Config / Play):')
   console.table(rows)
+  console.log(`Opt-in item resource pack ProtoDef checks: ${packCheckedTotal} packets checked across 7 minecraft-data versions.`)
   if (totalFailures > 0) {
     console.error(`\nSchema check failed with ${totalFailures} failure(s).`)
     process.exit(1)
   }
-  console.log('\nAll schema, framing, serverbound, and diagnostics checks passed.')
+  console.log('\nAll schema, framing, serverbound, item-pack, and diagnostics checks passed.')
 }
 
 main()

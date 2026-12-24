@@ -3,6 +3,7 @@ use crate::generated::packets::{cb_config, sb_config};
 use crate::generated::tags::{REMOVED_REGISTRIES, TAG_ADDED, TAG_REMOVED_REGISTRIES, TAG_RENAMES};
 use crate::mappings;
 use crate::nbt::{NbtTag, read_nameless, write_nameless};
+use crate::pack;
 use crate::play_sb::mod_list_exceeds_26_4_1_caps;
 use crate::state::{ConnState, DimensionInfo, PacketAction, Version};
 use crate::text;
@@ -54,8 +55,9 @@ pub fn translate_clientbound(
 pub fn translate_serverbound(
     packet_id: i32,
     payload: &[u8],
-    from: Version,
+    conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
+    let from = conn.version;
     if from >= Version::V26_4 {
         if packet_id == sb_config::CUSTOM_PAYLOAD && mod_list_exceeds_26_4_1_caps(payload) {
             return Ok(PacketAction::Cancel { extras: Vec::new() });
@@ -67,6 +69,19 @@ pub fn translate_serverbound(
     };
     if mapped_id == sb_config::CUSTOM_PAYLOAD && mod_list_exceeds_26_4_1_caps(payload) {
         return Ok(PacketAction::Cancel { extras: Vec::new() });
+    }
+    if mapped_id == sb_config::RESOURCE_PACK
+        && let Some(pack_info) = &conn.item_pack
+    {
+        let mut r = BufReader::new(payload);
+        if let Ok(uuid) = r.read_uuid()
+            && uuid == pack_info.uuid
+        {
+            if let Ok(status) = r.read_varint() {
+                conn.item_pack_declined = pack::is_pack_declined_status(status);
+            }
+            return Ok(PacketAction::Cancel { extras: Vec::new() });
+        }
     }
     if mapped_id == packet_id {
         Ok(PacketAction::Pass)

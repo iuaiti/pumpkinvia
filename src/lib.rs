@@ -1,3 +1,5 @@
+use std::fs;
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use pumpkin_plugin_api::{
@@ -8,13 +10,13 @@ use pumpkin_plugin_api::{
         PacketSentEvent, PlayerLeaveEvent,
     },
     events_wit::{JavaConnectionState, RawPacket},
-    register_plugin,
+    permissions, register_plugin,
 };
 use pumpkinvia_core::{
-    CodecError, ConnRegistry, FaultAnnouncement, PacketAction, PacketBound, PacketState,
-    PrePlayState, Version, packet_name, translate_play_clientbound_tracked,
-    translate_play_serverbound_tracked, translate_preplay_clientbound_tracked,
-    translate_preplay_serverbound_tracked,
+    CodecError, ConnRegistry, DEFAULT_CONFIG_TOML, FaultAnnouncement, PacketAction, PacketBound,
+    PacketState, PrePlayState, ResourcePackConfig, Version, packet_name,
+    translate_play_clientbound_tracked, translate_play_serverbound_tracked,
+    translate_preplay_clientbound_tracked, translate_preplay_serverbound_tracked,
 };
 
 static REGISTRY: LazyLock<ConnRegistry> = LazyLock::new(ConnRegistry::new);
@@ -369,6 +371,57 @@ impl EventHandler<PlayerLeaveEvent> for PlayerLeaveCleanup {
     }
 }
 
+fn load_resource_pack_config(data_folder: &str) -> ResourcePackConfig {
+    let normalized = data_folder.replace('\\', "/");
+    if normalized.is_empty() {
+        return ResourcePackConfig::default();
+    }
+    let dir = PathBuf::from(&normalized);
+    let path = dir.join("config.toml");
+
+    if path.exists() {
+        let content = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Failed to read PumpkinVia config.toml; item resource pack stays disabled"
+                );
+                return ResourcePackConfig::default();
+            }
+        };
+        match ResourcePackConfig::from_toml(&content) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "Invalid PumpkinVia config.toml; item resource pack stays disabled"
+                );
+                ResourcePackConfig::default()
+            }
+        }
+    } else {
+        if let Err(err) = fs::create_dir_all(&dir) {
+            tracing::warn!(
+                dir = %dir.display(),
+                error = %err,
+                "Could not create PumpkinVia data folder; item resource pack stays disabled"
+            );
+            return ResourcePackConfig::default();
+        }
+        if let Err(err) = fs::write(&path, DEFAULT_CONFIG_TOML) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "Could not write default PumpkinVia config.toml; item resource pack stays disabled"
+            );
+        }
+        ResourcePackConfig::default()
+    }
+}
+
 pub struct PumpkinVia;
 
 impl Plugin for PumpkinVia {
@@ -383,11 +436,26 @@ impl Plugin for PumpkinVia {
             authors: vec!["iuaititi".to_owned()],
             description: "In-process Minecraft Java Edition multiversion (1.21.4 - 26.4) plugin for Pumpkin 26.4.1".to_owned(),
             dependencies: Vec::new(),
-            permissions: Vec::new(),
+            permissions: vec![
+                permissions::FS_READ_DATA.to_owned(),
+                permissions::FS_WRITE_DATA.to_owned(),
+            ],
         }
     }
 
     async fn on_load(&self, context: Context) -> Result<()> {
+        let rp_config = load_resource_pack_config(&context.get_data_folder());
+        let rp_active = rp_config.enabled
+            && Version::ALL
+                .iter()
+                .any(|&v| rp_config.resolve_for(v).is_some());
+        if rp_config.enabled && !rp_active {
+            tracing::warn!(
+                "PumpkinVia [resource_pack] enabled = true, but no pack URL is configured; skipping pack delivery"
+            );
+        }
+        REGISTRY.set_resource_pack(rp_config);
+
         context.register_java_versions(&[
             JavaMinecraftVersion::V1214,
             JavaMinecraftVersion::V1215,
@@ -427,7 +495,15 @@ impl Plugin for PumpkinVia {
             false,
         );
 
-        tracing::info!("PumpkinVia loaded: supporting Java 1.21.4 - 26.4 on Pumpkin 26.4.1");
+        if rp_active {
+            tracing::info!(
+                "PumpkinVia loaded: supporting Java 1.21.4 - 26.4 on Pumpkin 26.4.1 (newer-item resource pack: enabled for 1.21.4 - 26.3)"
+            );
+        } else {
+            tracing::info!(
+                "PumpkinVia loaded: supporting Java 1.21.4 - 26.4 on Pumpkin 26.4.1 (newer-item resource pack: disabled)"
+            );
+        }
         Ok(())
     }
 

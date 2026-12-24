@@ -10,6 +10,7 @@ pub mod items;
 pub mod login;
 pub mod mappings;
 pub mod nbt;
+pub mod pack;
 pub mod particles;
 pub mod play_cb;
 pub mod play_sb;
@@ -20,6 +21,10 @@ pub use codec::CodecError;
 pub use diag::{
     ConnDiag, ConnSummary, DiagDrop, DiagFault, FaultAnnouncement, PacketBound, PacketState,
     packet_name,
+};
+pub use pack::{
+    DEFAULT_CONFIG_TOML, ITEM_PACK_NAMESPACE, ItemPackOptions, ResolvedItemPack,
+    ResourcePackConfig, VersionPackOverride,
 };
 pub use state::{ConnRegistry, ConnState, ExtraPacket, PacketAction, PrePlayState, Version};
 
@@ -74,7 +79,7 @@ pub fn translate_preplay_serverbound_tracked(
     registry.with_conn(conn_id, version, |conn| {
         let result = match state {
             PrePlayState::Login => login::translate_serverbound(packet_id, payload, version),
-            PrePlayState::Config => config::translate_serverbound(packet_id, payload, version),
+            PrePlayState::Config => config::translate_serverbound(packet_id, payload, conn),
         };
         let announce =
             conn.diag
