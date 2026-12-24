@@ -2723,7 +2723,7 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert_eq!(r6.read_string().unwrap(), "pumpkinvia:copper_helmet");
     assert_eq!(r6.read_varint().unwrap(), 6);
     let _ = read_nameless(&mut r6).unwrap();
-    assert_eq!(r6.read_varint().unwrap(), 24); // 1.21.6 EQUIPPABLE
+    assert_eq!(r6.read_varint().unwrap(), 28); // 1.21.6 EQUIPPABLE
     assert_eq!(r6.read_varint().unwrap(), 4); // HEAD slot
     assert_eq!(r6.read_varint().unwrap(), 0); // inline sound
     assert_eq!(r6.read_string().unwrap(), "minecraft:item.armor.equip_iron");
@@ -2837,16 +2837,36 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     );
     syn_name.insert("fallback", NbtTag::String("Copper Helmet".to_owned()));
     write_nameless(&mut name_bytes, Some(&syn_name));
+    let mut eq_bytes = BufWriter::new();
+    eq_bytes.write_varint(4); // HEAD
+    eq_bytes.write_varint(0); // inline sound
+    eq_bytes.write_string("minecraft:item.armor.equip_iron");
+    eq_bytes.write_bool(false); // no range
+    eq_bytes.write_bool(true); // has asset_id
+    eq_bytes.write_string("pumpkinvia:copper");
+    eq_bytes.write_bool(false);
+    eq_bytes.write_bool(false);
+    eq_bytes.write_bool(true);
+    eq_bytes.write_bool(true);
+    eq_bytes.write_bool(true);
+    eq_bytes.write_bool(false);
+    eq_bytes.write_bool(false);
+    eq_bytes.write_varint(0);
+    eq_bytes.write_string("minecraft:intentionally_empty");
+    eq_bytes.write_bool(false);
+
     let mut creative_in = BufWriter::new();
     creative_in.write_i16(36); // slot
     creative_in.write_varint(1); // count
     creative_in.write_varint(1); // stand-in item id
-    creative_in.write_varint(2); // add_len
+    creative_in.write_varint(3); // add_len
     creative_in.write_varint(0); // rem_len
     creative_in.write_varint(7); // 1.21.6 ITEM_MODEL
     creative_in.write_byte_array(model_bytes.as_slice());
     creative_in.write_varint(6); // 1.21.6 ITEM_NAME
     creative_in.write_byte_array(name_bytes.as_slice());
+    creative_in.write_varint(28); // 1.21.6 EQUIPPABLE
+    creative_in.write_byte_array(eq_bytes.as_slice());
 
     let sb_creative_1216 = 55; // 1.21.6 SB_PLAY SET_CREATIVE_MODE_SLOT -> host 57
     let PacketAction::Rewrite {
