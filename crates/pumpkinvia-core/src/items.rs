@@ -2897,7 +2897,14 @@ fn upgrade_nested_item_body_o2n(
         }
     }
     let mut mapped_item = mappings::remap_item_o2n(item_id, from);
-    restore_and_clean_components(from, item_id, &mut mapped_item, &mut added, &mut removed, true);
+    restore_and_clean_components(
+        from,
+        item_id,
+        &mut mapped_item,
+        &mut added,
+        &mut removed,
+        true,
+    );
 
     let safe_item = if mapped_item >= 0 { mapped_item } else { 1 };
     w.write_varint(safe_item);

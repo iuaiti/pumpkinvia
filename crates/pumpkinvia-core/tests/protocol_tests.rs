@@ -12,9 +12,7 @@ use pumpkinvia_core::generated::newer_items::NEWER_ITEMS;
 use pumpkinvia_core::generated::packets::{cb_config, cb_play, sb_config, sb_play};
 use pumpkinvia_core::items;
 use pumpkinvia_core::mappings;
-use pumpkinvia_core::nbt::{
-    NbtTag, hash_ops_nbt, nbt_to_text_json, read_nameless, write_nameless,
-};
+use pumpkinvia_core::nbt::{NbtTag, hash_ops_nbt, nbt_to_text_json, read_nameless, write_nameless};
 use pumpkinvia_core::{
     ConnDiag, ConnRegistry, DEFAULT_CONFIG_TOML, FaultAnnouncement, PacketAction, PacketBound,
     PacketState, PrePlayState, ResourcePackConfig, Version, packet_name,
@@ -3007,7 +3005,10 @@ fn hash_ops_nbt_matches_vanilla_26_4_1_vectors() {
             "list",
             NbtTag::List(
                 8,
-                vec![NbtTag::String("a".to_owned()), NbtTag::String("b".to_owned())],
+                vec![
+                    NbtTag::String("a".to_owned()),
+                    NbtTag::String("b".to_owned()),
+                ],
             ),
             1_583_971_709,
         ),
@@ -3204,14 +3205,10 @@ fn newer_item_preservation_and_roundtrip_all_versions() {
             }
             let id_26_4 = i32::from(info.id_26_4);
             let slot_in = build_container_slot_26_4(id_26_4, &[]);
-            let PacketAction::Rewrite { payload: cb, .. } = translate_play_clientbound(
-                &reg,
-                conn_id,
-                v,
-                cb_play::CONTAINER_SET_SLOT,
-                &slot_in,
-            )
-            .unwrap() else {
+            let PacketAction::Rewrite { payload: cb, .. } =
+                translate_play_clientbound(&reg, conn_id, v, cb_play::CONTAINER_SET_SLOT, &slot_in)
+                    .unwrap()
+            else {
                 panic!("expected Rewrite for {v:?} item {}", info.name);
             };
             let cr_in = cb_slot_to_creative_packet(v, &cb);
