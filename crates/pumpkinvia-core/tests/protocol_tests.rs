@@ -3296,8 +3296,8 @@ fn newer_item_preservation_and_roundtrip_all_versions() {
     assert_eq!(cn_restored.get_str("text"), Some("My Sulfur"));
     assert_eq!(rt.remaining(), 0);
 
-    // 4) Nested sulfur inside Shulker Box CONTAINER + dropped 26.4-only component (ATTACK_RANGE)
-    //    survive Creative roundtrip on 1.21.11!
+    // 4) Nested sulfur inside Shulker Box CONTAINER + dropped 26.4-only component
+    //    (SULFUR_CUBE_CONTENT) survive Creative roundtrip on 1.21.11!
     let mut cont_26_4 = BufWriter::new();
     cont_26_4.write_varint(1); // 1 slot in container
     cont_26_4.write_bool(true); // present
@@ -3305,15 +3305,16 @@ fn newer_item_preservation_and_roundtrip_all_versions() {
     cont_26_4.write_varint(5);
     cont_26_4.write_varint(0);
     cont_26_4.write_varint(0);
-    let mut atk_range_26_4 = BufWriter::new();
-    for v in [0.0f32, 4.5, 0.0, 5.0, 0.25, 1.0] {
-        atk_range_26_4.write_f32(v);
-    }
+    let mut cube_content_26_4 = BufWriter::new();
+    cube_content_26_4.write_varint(sulfur_26_4); // ItemTemplate: sulfur x1
+    cube_content_26_4.write_varint(1);
+    cube_content_26_4.write_varint(0);
+    cube_content_26_4.write_varint(0);
     let shulker_slot = build_container_slot_26_4(
-        1, // native item carrying both CONTAINER(sulfur) and dropped ATTACK_RANGE
+        1, // native item carrying both CONTAINER(sulfur) and dropped SULFUR_CUBE_CONTENT
         &[
             (comp_26_4::CONTAINER, cont_26_4.as_slice()),
-            (comp_26_4::ATTACK_RANGE, atk_range_26_4.as_slice()),
+            (comp_26_4::SULFUR_CUBE_CONTENT, cube_content_26_4.as_slice()),
         ],
     );
     let PacketAction::Rewrite {
@@ -3386,12 +3387,12 @@ fn newer_item_preservation_and_roundtrip_all_versions() {
     assert_eq!(rso.read_i16().unwrap(), 36);
     assert_eq!(rso.read_varint().unwrap(), 1);
     assert_eq!(rso.read_varint().unwrap(), 1);
-    assert_eq!(rso.read_varint().unwrap(), 2); // CONTAINER + restored ATTACK_RANGE
+    assert_eq!(rso.read_varint().unwrap(), 2); // CONTAINER + restored SULFUR_CUBE_CONTENT
     assert_eq!(rso.read_varint().unwrap(), 0);
     assert_eq!(rso.read_varint().unwrap(), comp_26_4::CONTAINER);
     assert_eq!(rso.read_byte_array().unwrap(), cont_26_4.as_slice());
-    assert_eq!(rso.read_varint().unwrap(), comp_26_4::ATTACK_RANGE);
-    assert_eq!(rso.read_byte_array().unwrap(), atk_range_26_4.as_slice());
+    assert_eq!(rso.read_varint().unwrap(), comp_26_4::SULFUR_CUBE_CONTENT);
+    assert_eq!(rso.read_byte_array().unwrap(), cube_content_26_4.as_slice());
     assert_eq!(rso.remaining(), 0);
 
     // 5) Newly-stuffed Bundle in Creative on 1.21.11 (no outer backup!) recursively restores sulfur
