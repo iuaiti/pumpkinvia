@@ -440,3 +440,158 @@ pub fn nbt_to_text_json(tag: &NbtTag) -> String {
     }
     out
 }
+
+#[rustfmt::skip]
+const CRC32C_STEP: [u32; 16] = [
+    0x0000_0000, 0x105E_C76F, 0x20BD_8EDE, 0x30E3_49B1,
+    0x417B_1DBC, 0x5125_DAD3, 0x61C6_9362, 0x7198_540D,
+    0x82F6_3B78, 0x92A8_FC17, 0xA24B_B5A6, 0xB215_72C9,
+    0xC38D_26C4, 0xD3D3_E1AB, 0xE330_A81A, 0xF36E_6F75,
+];
+
+struct Crc32c(u32);
+
+impl Crc32c {
+    const fn new() -> Self {
+        Self(0xFFFF_FFFF)
+    }
+
+    #[inline]
+    fn update_u8(&mut self, byte: u8) {
+        let mut s = self.0 ^ u32::from(byte);
+        s = (s >> 4) ^ CRC32C_STEP[(s & 0x0F) as usize];
+        self.0 = (s >> 4) ^ CRC32C_STEP[(s & 0x0F) as usize];
+    }
+
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.update_u8(b);
+        }
+    }
+
+    const fn finish(self) -> u32 {
+        self.0 ^ 0xFFFF_FFFF
+    }
+}
+
+/// Computes the standard Castagnoli CRC-32C checksum over `bytes`.
+#[must_use]
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = Crc32c::new();
+    crc.update(bytes);
+    crc.finish()
+}
+
+/// Computes vanilla Minecraft's `HashOps.CRC32C_INSTANCE` hash of a string.
+#[must_use]
+pub fn hash_ops_str(s: &str) -> u32 {
+    let mut crc = Crc32c::new();
+    crc.update_u8(12);
+    let utf16_len = if s.is_ascii() {
+        s.len()
+    } else {
+        s.encode_utf16().count()
+    };
+    crc.update(&(utf16_len as u32).to_le_bytes());
+    for unit in s.encode_utf16() {
+        crc.update(&unit.to_le_bytes());
+    }
+    crc.finish()
+}
+
+/// Computes vanilla Minecraft 1.21.5+ `HashOps.CRC32C_INSTANCE` hash of an `NbtTag`
+/// (matching `NbtOps.convertTo(HashOps.CRC32C_INSTANCE, tag)` used by `HashedStack`).
+#[must_use]
+pub fn hash_ops_nbt(tag: &NbtTag) -> u32 {
+    match tag {
+        NbtTag::Byte(v) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(6);
+            crc.update_u8(*v as u8);
+            crc.finish()
+        }
+        NbtTag::Short(v) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(7);
+            crc.update(&v.to_le_bytes());
+            crc.finish()
+        }
+        NbtTag::Int(v) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(8);
+            crc.update(&v.to_le_bytes());
+            crc.finish()
+        }
+        NbtTag::Long(v) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(9);
+            crc.update(&v.to_le_bytes());
+            crc.finish()
+        }
+        NbtTag::Float(v) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(10);
+            crc.update(&v.to_bits().to_le_bytes());
+            crc.finish()
+        }
+        NbtTag::Double(v) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(11);
+            crc.update(&v.to_bits().to_le_bytes());
+            crc.finish()
+        }
+        NbtTag::String(s) => hash_ops_str(s),
+        NbtTag::List(_, items) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(4);
+            for item in items {
+                crc.update(&hash_ops_nbt(item).to_le_bytes());
+            }
+            crc.update_u8(5);
+            crc.finish()
+        }
+        NbtTag::Compound(entries) => {
+            let mut hashed: Vec<(u32, u32)> = entries
+                .iter()
+                .map(|(k, v)| (hash_ops_str(k), hash_ops_nbt(v)))
+                .collect();
+            hashed.sort_unstable();
+            let mut crc = Crc32c::new();
+            crc.update_u8(2);
+            for (k, v) in hashed {
+                crc.update(&k.to_le_bytes());
+                crc.update(&v.to_le_bytes());
+            }
+            crc.update_u8(3);
+            crc.finish()
+        }
+        NbtTag::ByteArray(vals) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(14);
+            for &v in vals {
+                crc.update_u8(v as u8);
+            }
+            crc.update_u8(15);
+            crc.finish()
+        }
+        NbtTag::IntArray(vals) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(16);
+            for &v in vals {
+                crc.update(&v.to_le_bytes());
+            }
+            crc.update_u8(17);
+            crc.finish()
+        }
+        NbtTag::LongArray(vals) => {
+            let mut crc = Crc32c::new();
+            crc.update_u8(18);
+            for &v in vals {
+                crc.update(&v.to_le_bytes());
+            }
+            crc.update_u8(19);
+            crc.finish()
+        }
+    }
+}

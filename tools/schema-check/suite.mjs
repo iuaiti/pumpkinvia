@@ -514,6 +514,12 @@ function buildFullClientboundStream () {
     .varint(1).varint(1).i16(0)
     .varint(1).varint(1).varint(0).varint(0) // 1x stone, 0 add, 0 rem
     .toBuffer()))
+  // 21: container_set_slot with sulfur (38, added in 26.2) -> verifies always-on
+  // PumpkinVia custom_data + fallback item_name preservation against real ProtoDef!
+  playFrames.push(framePacket(21, new Buf()
+    .varint(0).varint(2).i16(36)
+    .varint(1).varint(38).varint(0).varint(0)
+    .toBuffer()))
   playFrames.push(framePacket(19, new Buf()
     .varint(1).varint(2)
     .varint(1).varint(0) // 1 empty slot
@@ -676,6 +682,47 @@ function main () {
     if (sbPlayRes.status !== 0 || sbPlayOut.error || sbPlayOut.frames.length !== expectedSbPlayOut) {
       schemaFailed++
       errors.push(`sb_play expected ${expectedSbPlayOut} frames, got ${sbPlayOut.frames.length} (status=${sbPlayRes.status})`)
+    }
+
+    // Verify always-on Creative roundtrip for sulfur (38) when resource pack is disabled
+    if (v.proto <= 775) { // <= 26.1 (sulfur added in 26.2)
+      const sbCreativeId = v.proto <= 770 ? 54 : (v.proto <= 774 ? 55 : 56)
+      const sandstoneClientId = 198 // sandstone id on 1.21.4..26.1
+      const pvCd = nbtCompound(t => {
+        t.compound('PumpkinVia', pv => {
+          pv.int('id', 38)
+          pv.byte('s', 3)
+        })
+      })
+      const synName = nbtCompound(t => {
+        t.str('translate', 'pumpkinvia.item.sulfur')
+        t.str('fallback', 'Sulfur')
+      })
+      const itemNameCid = v.proto <= 773 ? 6 : 9
+      const crPayload = v.proto === 769
+        ? new Buf()
+          .i16(36).varint(1).varint(sandstoneClientId)
+          .varint(2).varint(0)
+          .varint(itemNameCid).bytes(synName)
+          .varint(0).bytes(pvCd)
+          .toBuffer()
+        : new Buf()
+          .i16(36).varint(1).varint(sandstoneClientId)
+          .varint(2).varint(0)
+          .varint(itemNameCid).byteArray(synName)
+          .varint(0).byteArray(pvCd)
+          .toBuffer()
+      const crRes = runXlate(
+        ['--client', String(v.proto), '--state', 'play', '--bound', 'serverbound'],
+        framePacket(sbCreativeId, crPayload)
+      )
+      const crOut = scanFrames(crRes.stdout)
+      // Expect pristine 26.4 SET_CREATIVE_MODE_SLOT (id=57): i16(36), count=1, item=38, add=0, rem=0
+      const expectedCr = new Buf().varint(57).i16(36).varint(1).varint(38).varint(0).varint(0).toBuffer()
+      if (crRes.status !== 0 || crOut.error || crOut.frames.length !== 1 || !crOut.frames[0].payload.equals(expectedCr)) {
+        schemaFailed++
+        errors.push(`sb_play creative sulfur restore failed (status=${crRes.status})`)
+      }
     }
 
     if (schemaFailed > 0) {

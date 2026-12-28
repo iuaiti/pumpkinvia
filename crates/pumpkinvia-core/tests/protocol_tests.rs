@@ -8,10 +8,13 @@ use pumpkinvia_core::diag::{ANNOUNCE_FAULTS, MAX_DROPS, MAX_EVENTS, MAX_MESSAGE,
 use pumpkinvia_core::generated::ids::{
     BED_STATE_MIN_26_4, BLOCK_STATE_COUNTS, arg_26_4, comp_26_4, entity_26_4,
 };
+use pumpkinvia_core::generated::newer_items::NEWER_ITEMS;
 use pumpkinvia_core::generated::packets::{cb_config, cb_play, sb_config, sb_play};
 use pumpkinvia_core::items;
 use pumpkinvia_core::mappings;
-use pumpkinvia_core::nbt::{NbtTag, nbt_to_text_json, read_nameless, write_nameless};
+use pumpkinvia_core::nbt::{
+    NbtTag, hash_ops_nbt, nbt_to_text_json, read_nameless, write_nameless,
+};
 use pumpkinvia_core::{
     ConnDiag, ConnRegistry, DEFAULT_CONFIG_TOML, FaultAnnouncement, PacketAction, PacketBound,
     PacketState, PrePlayState, ResourcePackConfig, Version, packet_name,
@@ -2556,6 +2559,8 @@ fn item_resource_pack_opt_in_delivery_injection_and_roundtrip() {
     assert!(extras.is_empty());
 
     // copper_sword = 1053 in 26.4 (added in 1.21.9)
+    // With resource pack disabled, NO item_model/equippable is injected, only fallback item_name
+    // and the always-on PumpkinVia custom_data preservation marker.
     let copper_sword_slot = build_container_slot_26_4(1053, &[]);
     let PacketAction::Rewrite { payload, .. } = translate_play_clientbound(
         &disabled_reg,
@@ -2573,8 +2578,19 @@ fn item_resource_pack_opt_in_delivery_injection_and_roundtrip() {
     assert_eq!(r.read_i16().unwrap(), 36);
     assert_eq!(r.read_varint().unwrap(), 1); // count
     let _mapped_item = r.read_varint().unwrap();
-    assert_eq!(r.read_varint().unwrap(), 0); // 0 added components when disabled
+    assert_eq!(r.read_varint().unwrap(), 2); // fallback item_name + PumpkinVia custom_data
     assert_eq!(r.read_varint().unwrap(), 0);
+    assert_eq!(r.read_varint().unwrap(), 6); // 1.21.4 ITEM_NAME (no ITEM_MODEL 7!)
+    let fallback_name = read_nameless(&mut r).unwrap().unwrap();
+    assert_eq!(fallback_name.get_str("fallback"), Some("Copper Sword"));
+    assert_eq!(r.read_varint().unwrap(), 0); // CUSTOM_DATA
+    let pv_cd = read_nameless(&mut r).unwrap().unwrap();
+    assert_eq!(
+        pv_cd
+            .get(items::PV_CUSTOM_DATA_KEY)
+            .and_then(|t| t.get_i32("id")),
+        Some(1053)
+    );
     assert_eq!(r.remaining(), 0);
 
     // 2) TOML parser supports templates, per-version overrides, and rejects invalid SHA-1 / keys
@@ -2657,7 +2673,7 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert_eq!(r.read_i16().unwrap(), 36);
     assert_eq!(r.read_varint().unwrap(), 1);
     let _standin = r.read_varint().unwrap();
-    assert_eq!(r.read_varint().unwrap(), 2); // item_model + item_name
+    assert_eq!(r.read_varint().unwrap(), 3); // item_model + item_name + custom_data marker
     assert_eq!(r.read_varint().unwrap(), 0);
     assert_eq!(r.read_varint().unwrap(), 7); // 1.21.4 ITEM_MODEL
     assert_eq!(r.read_string().unwrap(), "pumpkinvia:copper_sword");
@@ -2668,6 +2684,14 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         Some("pumpkinvia.item.copper_sword")
     );
     assert_eq!(name_tag.get_str("fallback"), Some("Copper Sword"));
+    assert_eq!(r.read_varint().unwrap(), 0); // CUSTOM_DATA
+    let cd_tag = read_nameless(&mut r).unwrap().unwrap();
+    assert_eq!(
+        cd_tag
+            .get(items::PV_CUSTOM_DATA_KEY)
+            .and_then(|t| t.get_i32("id")),
+        Some(1053)
+    );
     assert_eq!(r.remaining(), 0);
 
     // On 1.21.9, copper_sword exists natively -> 0 components injected
@@ -2717,7 +2741,7 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         r6.read_varint().unwrap(),
         r6.read_varint().unwrap(),
     );
-    assert_eq!(r6.read_varint().unwrap(), 3); // item_model + item_name + equippable
+    assert_eq!(r6.read_varint().unwrap(), 4); // item_model + item_name + equippable + custom_data
     assert_eq!(r6.read_varint().unwrap(), 0);
     assert_eq!(r6.read_varint().unwrap(), 7);
     assert_eq!(r6.read_string().unwrap(), "pumpkinvia:copper_helmet");
@@ -2731,7 +2755,8 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert!(r6.read_bool().unwrap()); // has asset_id
     assert_eq!(r6.read_string().unwrap(), "pumpkinvia:copper");
 
-    // 6) Explicit server ITEM_MODEL & CUSTOM_NAME are preserved, never overwritten
+    // 6) Explicit server ITEM_MODEL & CUSTOM_NAME are preserved, never overwritten;
+    //    custom_data marker is still attached so Creative roundtrip keeps the real 26.4 ID.
     let mut custom_model = BufWriter::new();
     custom_model.write_string("myserver:custom_blade");
     let mut custom_name = BufWriter::new();
@@ -2766,12 +2791,25 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         re.read_varint().unwrap(),
         re.read_varint().unwrap(),
     );
-    assert_eq!(re.read_varint().unwrap(), 2); // only server's 2 components, nothing injected
+    assert_eq!(re.read_varint().unwrap(), 3); // server's 2 components + PumpkinVia custom_data
     assert_eq!(re.read_varint().unwrap(), 0);
     assert_eq!(re.read_varint().unwrap(), 7);
     assert_eq!(re.read_string().unwrap(), "myserver:custom_blade");
+    assert_eq!(re.read_varint().unwrap(), 5); // 1.21.4 CUSTOM_NAME
+    let ex_name = read_nameless(&mut re).unwrap().unwrap();
+    assert_eq!(ex_name.get_str("text"), Some("Excalibur"));
+    assert_eq!(re.read_varint().unwrap(), 0); // CUSTOM_DATA preservation marker
+    let ex_cd = read_nameless(&mut re).unwrap().unwrap();
+    assert_eq!(
+        ex_cd
+            .get(items::PV_CUSTOM_DATA_KEY)
+            .and_then(|t| t.get_i32("id")),
+        Some(1053)
+    );
+    assert_eq!(re.remaining(), 0);
 
-    // 7) Serverbound RESOURCE_PACK cancels our UUID & stops injection on DECLINED; passes other UUIDs
+    // 7) Serverbound RESOURCE_PACK cancels our UUID & stops model injection on DECLINED;
+    //    passes other UUIDs; keeps safe fallback item_name + custom_data preservation.
     let mut other_rp = BufWriter::new();
     other_rp.write_bytes(&[0x99u8; 16]);
     other_rp.write_varint(0);
@@ -2801,7 +2839,7 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         .unwrap(),
         PacketAction::Cancel { extras: Vec::new() }
     );
-    // After decline, new slots no longer inject synthetic components
+    // After decline, new slots no longer inject ITEM_MODEL / EQUIPPABLE (only fallback name + custom_data)
     let PacketAction::Rewrite {
         payload: after_decline,
         ..
@@ -2824,7 +2862,13 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         rd.read_varint().unwrap(),
         rd.read_varint().unwrap(),
     );
+    assert_eq!(rd.read_varint().unwrap(), 2); // item_name + custom_data (NO item_model!)
     assert_eq!(rd.read_varint().unwrap(), 0);
+    assert_eq!(rd.read_varint().unwrap(), 6); // ITEM_NAME
+    let _ = read_nameless(&mut rd).unwrap();
+    assert_eq!(rd.read_varint().unwrap(), 0); // CUSTOM_DATA
+    let _ = read_nameless(&mut rd).unwrap();
+    assert_eq!(rd.remaining(), 0);
 
     // 8) Creative slot roundtrip on 1.21.6 restores copper_helmet (1095) and strips synthetic comps
     let mut model_bytes = BufWriter::new();
@@ -2892,4 +2936,618 @@ sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     assert_eq!(rc.read_varint().unwrap(), 0); // synthetic components stripped!
     assert_eq!(rc.read_varint().unwrap(), 0);
     assert_eq!(rc.remaining(), 0);
+}
+
+fn client_sb_packet_id(v: Version, host_id: i32) -> i32 {
+    (0..128)
+        .find(|&cid| mappings::remap_sb_play(cid, v) == Some(host_id))
+        .expect("missing client sb_play packet id")
+}
+
+/// Converts a translated clientbound `CONTAINER_SET_SLOT` packet carrying simple NBT components
+/// (`CUSTOM_DATA` / `ITEM_NAME` / `CUSTOM_NAME`) into the matching serverbound
+/// `SET_CREATIVE_MODE_SLOT` packet that client version `v` sends back to the server.
+fn cb_slot_to_creative_packet(v: Version, cb_slot_payload: &[u8]) -> Vec<u8> {
+    let mut r = BufReader::new(cb_slot_payload);
+    let _win = r.read_varint().unwrap();
+    let _state = r.read_varint().unwrap();
+    let slot_idx = r.read_i16().unwrap();
+    if v <= Version::V1_21_4 {
+        let mut w = BufWriter::new();
+        w.write_i16(slot_idx);
+        w.write_bytes(r.read_remaining());
+        return w.into_vec();
+    }
+    let count = r.read_varint().unwrap();
+    let mut w = BufWriter::new();
+    w.write_i16(slot_idx);
+    w.write_varint(count);
+    if count <= 0 {
+        return w.into_vec();
+    }
+    let item_id = r.read_varint().unwrap();
+    let add_len = r.read_varint_len("test_add").unwrap();
+    let rem_len = r.read_varint_len("test_rem").unwrap();
+    w.write_varint(item_id);
+    w.write_varint(add_len as i32);
+    w.write_varint(rem_len as i32);
+    for _ in 0..add_len {
+        let cid = r.read_varint().unwrap();
+        let start = r.position();
+        let before = r.remaining_slice();
+        let _ = read_nameless(&mut r).unwrap();
+        let len = r.position() - start;
+        w.write_varint(cid);
+        w.write_byte_array(&before[..len]);
+    }
+    for _ in 0..rem_len {
+        w.write_varint(r.read_varint().unwrap());
+    }
+    assert_eq!(r.remaining(), 0);
+    w.into_vec()
+}
+
+#[test]
+fn hash_ops_nbt_matches_vanilla_26_4_1_vectors() {
+    let mut one = NbtTag::empty_compound();
+    one.insert("Refract|773", NbtTag::Int(1651));
+    let vectors: Vec<(&str, NbtTag, i32)> = vec![
+        ("byte", NbtTag::Byte(-3), -722_991_802),
+        ("short", NbtTag::Short(-300), 1_041_873_889),
+        ("int", NbtTag::Int(70_000), -743_182_218),
+        ("long", NbtTag::Long(-5_000_000_000), 1_145_392_769),
+        ("float", NbtTag::Float(1.5), -1_709_970_540),
+        ("double", NbtTag::Double(-0.1), 1_438_588_090),
+        ("text", NbtTag::String("dør 😀".to_owned()), -472_567_871),
+        ("", NbtTag::String(String::new()), 1_615_905_556),
+        ("bytes", NbtTag::ByteArray(vec![1, -1]), 584_560_778),
+        ("ints", NbtTag::IntArray(vec![1, -1]), -1_024_574_055),
+        ("longs", NbtTag::LongArray(vec![1, -1]), -2_095_440_496),
+        (
+            "list",
+            NbtTag::List(
+                8,
+                vec![NbtTag::String("a".to_owned()), NbtTag::String("b".to_owned())],
+            ),
+            1_583_971_709,
+        ),
+        ("none", NbtTag::List(0, Vec::new()), -1_978_007_022),
+        ("inner", one, 1_027_325_616),
+        ("empty", NbtTag::empty_compound(), -982_207_288),
+        (
+            "mixed",
+            NbtTag::List(0, vec![NbtTag::Int(1), NbtTag::String("b".to_owned())]),
+            -2_032_935_078,
+        ),
+    ];
+    let mut all = NbtTag::empty_compound();
+    for (name, tag, want) in vectors {
+        assert_eq!(hash_ops_nbt(&tag) as i32, want, "vector {name}");
+        all.insert(name, tag);
+    }
+    assert_eq!(hash_ops_nbt(&all) as i32, 1_527_992_519);
+}
+
+#[test]
+fn newer_item_preservation_and_roundtrip_all_versions() {
+    // Default config: resource pack is DISABLED, yet newer items (like sulfur=38 on 1.21.11)
+    // must NEVER permanently downgrade to sandstone after Creative or Survival interactions.
+    let reg = ConnRegistry::new();
+    let sulfur_26_4 = 38;
+    let sulfur_slot = build_container_slot_26_4(sulfur_26_4, &[]);
+
+    // 1) Reviewer scenario: 1.21.11 takes sulfur (26.2 item) -> sees sandstone named "Sulfur"
+    //    with PumpkinVia custom_data marker -> Creative roundtrip restores pristine sulfur (38)!
+    let PacketAction::Rewrite {
+        payload: cb_12111, ..
+    } = translate_play_clientbound(
+        &reg,
+        1001,
+        Version::V1_21_11,
+        cb_play::CONTAINER_SET_SLOT,
+        &sulfur_slot,
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut r = BufReader::new(&cb_12111);
+    assert_eq!(r.read_varint().unwrap(), 0);
+    assert_eq!(r.read_varint().unwrap(), 1);
+    assert_eq!(r.read_i16().unwrap(), 36);
+    assert_eq!(r.read_varint().unwrap(), 1);
+    let sandstone_12111 = r.read_varint().unwrap();
+    assert_eq!(
+        sandstone_12111,
+        mappings::remap_item_n2o(sulfur_26_4, Version::V1_21_11)
+    );
+    assert_eq!(r.read_varint().unwrap(), 2); // ITEM_NAME + CUSTOM_DATA
+    assert_eq!(r.read_varint().unwrap(), 0);
+    let item_name_cid_12111 = r.read_varint().unwrap();
+    assert_eq!(
+        item_name_cid_12111,
+        mappings::remap_data_component_n2o(comp_26_4::ITEM_NAME, Version::V1_21_11)
+    );
+    let name_tag = read_nameless(&mut r).unwrap().unwrap();
+    assert_eq!(name_tag.get_str("fallback"), Some("Sulfur"));
+    assert_eq!(r.read_varint().unwrap(), 0); // CUSTOM_DATA
+    let cd_tag = read_nameless(&mut r).unwrap().unwrap();
+    assert_eq!(
+        cd_tag
+            .get(items::PV_CUSTOM_DATA_KEY)
+            .and_then(|t| t.get_i32("id")),
+        Some(sulfur_26_4)
+    );
+    assert_eq!(r.remaining(), 0);
+
+    // 1a) Creative roundtrip on 1.21.11 restores pristine sulfur (38), 0 extra components!
+    let creative_pkt = cb_slot_to_creative_packet(Version::V1_21_11, &cb_12111);
+    let sb_creative_12111 = client_sb_packet_id(Version::V1_21_11, sb_play::SET_CREATIVE_MODE_SLOT);
+    let PacketAction::Rewrite {
+        packet_id: cr_id,
+        payload: cr_out,
+        ..
+    } = translate_play_serverbound(
+        &reg,
+        1001,
+        Version::V1_21_11,
+        sb_creative_12111,
+        &creative_pkt,
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    assert_eq!(cr_id, sb_play::SET_CREATIVE_MODE_SLOT);
+    let mut rc = BufReader::new(&cr_out);
+    assert_eq!(rc.read_i16().unwrap(), 36);
+    assert_eq!(rc.read_varint().unwrap(), 1);
+    assert_eq!(rc.read_varint().unwrap(), sulfur_26_4); // restored to sulfur!
+    assert_eq!(rc.read_varint().unwrap(), 0); // 0 added components
+    assert_eq!(rc.read_varint().unwrap(), 0); // 0 removed components
+    assert_eq!(rc.remaining(), 0);
+
+    // 1b) Survival / chest CONTAINER_CLICK HashedSlot on 1.21.11 restores sulfur (38) with 0 hashes!
+    let cd_hash = hash_ops_nbt(&cd_tag) as i32;
+    let name_hash = hash_ops_nbt(&name_tag) as i32;
+    let mut click_in = BufWriter::new();
+    click_in.write_varint(0); // sync_id
+    click_in.write_varint(1); // state_id
+    click_in.write_i16(36); // slot
+    click_in.write_i8(0); // button
+    click_in.write_varint(0); // mode
+    click_in.write_varint(1); // 1 changed slot
+    click_in.write_i16(36);
+    click_in.write_bool(false); // slot now empty
+    // carried_item = sandstone with client's custom_data + item_name hashes
+    click_in.write_bool(true);
+    click_in.write_varint(sandstone_12111);
+    click_in.write_varint(1);
+    click_in.write_varint(2);
+    click_in.write_varint(item_name_cid_12111);
+    click_in.write_i32(name_hash);
+    click_in.write_varint(0); // CUSTOM_DATA
+    click_in.write_i32(cd_hash);
+    click_in.write_varint(0);
+
+    let sb_click_12111 = client_sb_packet_id(Version::V1_21_11, sb_play::CONTAINER_CLICK);
+    let PacketAction::Rewrite {
+        packet_id: clk_id,
+        payload: clk_out,
+        ..
+    } = translate_play_serverbound(
+        &reg,
+        1001,
+        Version::V1_21_11,
+        sb_click_12111,
+        click_in.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    assert_eq!(clk_id, sb_play::CONTAINER_CLICK);
+    let mut rclk = BufReader::new(&clk_out);
+    assert_eq!(rclk.read_varint().unwrap(), 0);
+    assert_eq!(rclk.read_varint().unwrap(), 1);
+    assert_eq!(rclk.read_i16().unwrap(), 36);
+    assert_eq!(rclk.read_i8().unwrap(), 0);
+    assert_eq!(rclk.read_varint().unwrap(), 0);
+    assert_eq!(rclk.read_varint().unwrap(), 1);
+    assert_eq!(rclk.read_i16().unwrap(), 36);
+    assert!(!rclk.read_bool().unwrap());
+    assert!(rclk.read_bool().unwrap());
+    assert_eq!(rclk.read_varint().unwrap(), sulfur_26_4); // restored sulfur!
+    assert_eq!(rclk.read_varint().unwrap(), 1);
+    assert_eq!(rclk.read_varint().unwrap(), 0); // synthetic hashes stripped!
+    assert_eq!(rclk.read_varint().unwrap(), 0);
+    assert_eq!(rclk.remaining(), 0);
+
+    // 1c) Switching back to 26.2 sends native sulfur with 0 synthetic components
+    let PacketAction::Rewrite {
+        payload: cb_262, ..
+    } = translate_play_clientbound(
+        &reg,
+        1002,
+        Version::V26_2,
+        cb_play::CONTAINER_SET_SLOT,
+        &sulfur_slot,
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut r262 = BufReader::new(&cb_262);
+    let _ = (
+        r262.read_varint().unwrap(),
+        r262.read_varint().unwrap(),
+        r262.read_i16().unwrap(),
+        r262.read_varint().unwrap(),
+    );
+    assert_eq!(
+        r262.read_varint().unwrap(),
+        mappings::remap_item_n2o(sulfur_26_4, Version::V26_2)
+    );
+    assert_eq!(r262.read_varint().unwrap(), 0); // 0 added components on native 26.2!
+    assert_eq!(r262.read_varint().unwrap(), 0);
+    assert_eq!(r262.remaining(), 0);
+
+    // 2) Exhaustive sweep: EVERY ONE of the 301 newer items across EVERY older version (1.21.4..26.3)
+    //    where it doesn't exist natively survives CONTAINER_SET_SLOT -> SET_CREATIVE_MODE_SLOT!
+    let mut tested_pairs = 0usize;
+    for &v in &Version::ALL[..9] {
+        let sb_cr = client_sb_packet_id(v, sb_play::SET_CREATIVE_MODE_SLOT);
+        let conn_id = 1100 + v.index() as u64;
+        for info in NEWER_ITEMS {
+            if (v.index() as u8) >= info.first_version_idx {
+                continue;
+            }
+            let id_26_4 = i32::from(info.id_26_4);
+            let slot_in = build_container_slot_26_4(id_26_4, &[]);
+            let PacketAction::Rewrite { payload: cb, .. } = translate_play_clientbound(
+                &reg,
+                conn_id,
+                v,
+                cb_play::CONTAINER_SET_SLOT,
+                &slot_in,
+            )
+            .unwrap() else {
+                panic!("expected Rewrite for {v:?} item {}", info.name);
+            };
+            let cr_in = cb_slot_to_creative_packet(v, &cb);
+            let PacketAction::Rewrite {
+                payload: cr_back, ..
+            } = translate_play_serverbound(&reg, conn_id, v, sb_cr, &cr_in).unwrap()
+            else {
+                panic!("expected Rewrite for creative {v:?} item {}", info.name);
+            };
+            let mut rb = BufReader::new(&cr_back);
+            assert_eq!(rb.read_i16().unwrap(), 36);
+            assert_eq!(rb.read_varint().unwrap(), 1);
+            assert_eq!(
+                rb.read_varint().unwrap(),
+                id_26_4,
+                "failed to restore {} on {v:?}",
+                info.name
+            );
+            assert_eq!(
+                rb.read_varint().unwrap(),
+                0,
+                "leftover added comps for {} on {v:?}",
+                info.name
+            );
+            assert_eq!(rb.read_varint().unwrap(), 0);
+            assert_eq!(rb.remaining(), 0);
+            tested_pairs += 1;
+        }
+    }
+    assert!(tested_pairs > 1500, "tested {tested_pairs} pairs");
+
+    // 3) Existing custom_data + custom_name on sulfur are preserved verbatim across roundtrip
+    let mut orig_cd = NbtTag::empty_compound();
+    orig_cd.insert("my_plugin", NbtTag::String("keep_me".to_owned()));
+    let mut orig_cd_w = BufWriter::new();
+    write_nameless(&mut orig_cd_w, Some(&orig_cd));
+    let mut orig_cn = NbtTag::empty_compound();
+    orig_cn.insert("text", NbtTag::String("My Sulfur".to_owned()));
+    let mut orig_cn_w = BufWriter::new();
+    write_nameless(&mut orig_cn_w, Some(&orig_cn));
+
+    let tagged_sulfur = build_container_slot_26_4(
+        sulfur_26_4,
+        &[
+            (comp_26_4::CUSTOM_DATA, orig_cd_w.as_slice()),
+            (comp_26_4::CUSTOM_NAME, orig_cn_w.as_slice()),
+        ],
+    );
+    let PacketAction::Rewrite { payload: cb_t, .. } = translate_play_clientbound(
+        &reg,
+        1003,
+        Version::V1_21_11,
+        cb_play::CONTAINER_SET_SLOT,
+        &tagged_sulfur,
+    )
+    .unwrap() else {
+        panic!("expected Rewrite");
+    };
+    let cr_t_in = cb_slot_to_creative_packet(Version::V1_21_11, &cb_t);
+    let PacketAction::Rewrite {
+        payload: cr_t_out, ..
+    } = translate_play_serverbound(&reg, 1003, Version::V1_21_11, sb_creative_12111, &cr_t_in)
+        .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut rt = BufReader::new(&cr_t_out);
+    assert_eq!(rt.read_i16().unwrap(), 36);
+    assert_eq!(rt.read_varint().unwrap(), 1);
+    assert_eq!(rt.read_varint().unwrap(), sulfur_26_4);
+    assert_eq!(rt.read_varint().unwrap(), 2); // CUSTOM_DATA + CUSTOM_NAME preserved
+    assert_eq!(rt.read_varint().unwrap(), 0);
+    assert_eq!(rt.read_varint().unwrap(), comp_26_4::CUSTOM_DATA);
+    let cd_bytes = rt.read_byte_array().unwrap();
+    let cd_restored = read_nameless(&mut BufReader::new(&cd_bytes))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cd_restored.get_str("my_plugin"), Some("keep_me"));
+    assert!(cd_restored.get(items::PV_CUSTOM_DATA_KEY).is_none());
+    assert_eq!(rt.read_varint().unwrap(), comp_26_4::CUSTOM_NAME);
+    let cn_bytes = rt.read_byte_array().unwrap();
+    let cn_restored = read_nameless(&mut BufReader::new(&cn_bytes))
+        .unwrap()
+        .unwrap();
+    assert_eq!(cn_restored.get_str("text"), Some("My Sulfur"));
+    assert_eq!(rt.remaining(), 0);
+
+    // 4) Nested sulfur inside Shulker Box CONTAINER + dropped 26.4-only component (ATTACK_RANGE)
+    //    survive Creative roundtrip on 1.21.11!
+    let mut cont_26_4 = BufWriter::new();
+    cont_26_4.write_varint(1); // 1 slot in container
+    cont_26_4.write_bool(true); // present
+    cont_26_4.write_varint(sulfur_26_4); // ItemTemplate: item_id=38, count=5
+    cont_26_4.write_varint(5);
+    cont_26_4.write_varint(0);
+    cont_26_4.write_varint(0);
+    let mut atk_range_26_4 = BufWriter::new();
+    for v in [0.0f32, 4.5, 0.0, 5.0, 0.25, 1.0] {
+        atk_range_26_4.write_f32(v);
+    }
+    let shulker_slot = build_container_slot_26_4(
+        1, // native item carrying both CONTAINER(sulfur) and dropped ATTACK_RANGE
+        &[
+            (comp_26_4::CONTAINER, cont_26_4.as_slice()),
+            (comp_26_4::ATTACK_RANGE, atk_range_26_4.as_slice()),
+        ],
+    );
+    let PacketAction::Rewrite {
+        payload: cb_shulk, ..
+    } = translate_play_clientbound(
+        &reg,
+        1004,
+        Version::V1_21_11,
+        cb_play::CONTAINER_SET_SLOT,
+        &shulker_slot,
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    // Parse clientbound slot components (CONTAINER + CUSTOM_DATA backup) and repack as creative pkt
+    let mut rs = BufReader::new(&cb_shulk);
+    let _ = (
+        rs.read_varint().unwrap(),
+        rs.read_varint().unwrap(),
+        rs.read_i16().unwrap(),
+        rs.read_varint().unwrap(),
+    );
+    let shulk_item_client = rs.read_varint().unwrap();
+    assert_eq!(rs.read_varint().unwrap(), 2); // CONTAINER + CUSTOM_DATA backup
+    assert_eq!(rs.read_varint().unwrap(), 0);
+    let cont_cid_12111 = rs.read_varint().unwrap();
+    let cont_start = rs.position();
+    let cont_slice = rs.remaining_slice();
+    // Skip 1.21.11 CONTAINER: varint(1) + Slot(count=5, item=sandstone, 2 comps: ITEM_NAME, CUSTOM_DATA)
+    assert_eq!(rs.read_varint().unwrap(), 1);
+    assert_eq!(rs.read_varint().unwrap(), 5);
+    assert_eq!(rs.read_varint().unwrap(), sandstone_12111);
+    assert_eq!(rs.read_varint().unwrap(), 2);
+    assert_eq!(rs.read_varint().unwrap(), 0);
+    let _ = rs.read_varint().unwrap();
+    let _ = read_nameless(&mut rs).unwrap();
+    let _ = rs.read_varint().unwrap();
+    let _ = read_nameless(&mut rs).unwrap();
+    let cont_client_bytes = cont_slice[..(rs.position() - cont_start)].to_vec();
+    assert_eq!(rs.read_varint().unwrap(), 0); // CUSTOM_DATA
+    let backup_cd_bytes = rs.read_remaining().to_vec();
+
+    let mut cr_shulk = BufWriter::new();
+    cr_shulk.write_i16(36);
+    cr_shulk.write_varint(1);
+    cr_shulk.write_varint(shulk_item_client);
+    cr_shulk.write_varint(2);
+    cr_shulk.write_varint(0);
+    cr_shulk.write_varint(cont_cid_12111);
+    cr_shulk.write_byte_array(&cont_client_bytes);
+    cr_shulk.write_varint(0);
+    cr_shulk.write_byte_array(&backup_cd_bytes);
+
+    let PacketAction::Rewrite {
+        payload: cr_shulk_out,
+        ..
+    } = translate_play_serverbound(
+        &reg,
+        1004,
+        Version::V1_21_11,
+        sb_creative_12111,
+        cr_shulk.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut rso = BufReader::new(&cr_shulk_out);
+    assert_eq!(rso.read_i16().unwrap(), 36);
+    assert_eq!(rso.read_varint().unwrap(), 1);
+    assert_eq!(rso.read_varint().unwrap(), 1);
+    assert_eq!(rso.read_varint().unwrap(), 2); // CONTAINER + restored ATTACK_RANGE
+    assert_eq!(rso.read_varint().unwrap(), 0);
+    assert_eq!(rso.read_varint().unwrap(), comp_26_4::CONTAINER);
+    assert_eq!(rso.read_byte_array().unwrap(), cont_26_4.as_slice());
+    assert_eq!(rso.read_varint().unwrap(), comp_26_4::ATTACK_RANGE);
+    assert_eq!(rso.read_byte_array().unwrap(), atk_range_26_4.as_slice());
+    assert_eq!(rso.remaining(), 0);
+
+    // 5) Newly-stuffed Bundle in Creative on 1.21.11 (no outer backup!) recursively restores sulfur
+    let mut bundle_12111 = BufWriter::new();
+    bundle_12111.write_varint(1); // 1 item in bundle
+    bundle_12111.write_varint(3); // Slot: count=3
+    bundle_12111.write_varint(sandstone_12111);
+    bundle_12111.write_varint(2); // ITEM_NAME + CUSTOM_DATA
+    bundle_12111.write_varint(0);
+    bundle_12111.write_varint(item_name_cid_12111);
+    write_nameless(&mut bundle_12111, Some(&name_tag));
+    bundle_12111.write_varint(0);
+    write_nameless(&mut bundle_12111, Some(&cd_tag));
+    let bundle_cid_12111 =
+        mappings::remap_data_component_n2o(comp_26_4::BUNDLE_CONTENTS, Version::V1_21_11);
+    let mut cr_bundle = BufWriter::new();
+    cr_bundle.write_i16(36);
+    cr_bundle.write_varint(1);
+    cr_bundle.write_varint(1); // dummy outer item
+    cr_bundle.write_varint(1);
+    cr_bundle.write_varint(0);
+    cr_bundle.write_varint(bundle_cid_12111);
+    cr_bundle.write_byte_array(bundle_12111.as_slice());
+    let PacketAction::Rewrite {
+        payload: cr_bundle_out,
+        ..
+    } = translate_play_serverbound(
+        &reg,
+        1005,
+        Version::V1_21_11,
+        sb_creative_12111,
+        cr_bundle.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut rbo = BufReader::new(&cr_bundle_out);
+    let _ = (
+        rbo.read_i16().unwrap(),
+        rbo.read_varint().unwrap(),
+        rbo.read_varint().unwrap(),
+    );
+    assert_eq!(rbo.read_varint().unwrap(), 1);
+    assert_eq!(rbo.read_varint().unwrap(), 0);
+    assert_eq!(rbo.read_varint().unwrap(), comp_26_4::BUNDLE_CONTENTS);
+    let b_bytes = rbo.read_byte_array().unwrap();
+    let mut rbi = BufReader::new(&b_bytes);
+    assert_eq!(rbi.read_varint().unwrap(), 1);
+    assert_eq!(rbi.read_varint().unwrap(), sulfur_26_4); // 26.4 ItemTemplate: item_id first!
+    assert_eq!(rbi.read_varint().unwrap(), 3); // count
+    assert_eq!(rbi.read_varint().unwrap(), 0); // synthetic comps stripped!
+    assert_eq!(rbi.read_varint().unwrap(), 0);
+    assert_eq!(rbi.remaining(), 0);
+
+    // 6) Forged PumpkinVia marker on wrong stand-in item (stone claiming to be sulfur) is ignored
+    let mut forged = NbtTag::empty_compound();
+    let mut forged_pv = NbtTag::empty_compound();
+    forged_pv.insert("id", NbtTag::Int(sulfur_26_4));
+    forged_pv.insert("s", NbtTag::Byte(1));
+    forged.insert(items::PV_CUSTOM_DATA_KEY, forged_pv);
+    let mut forged_cd = BufWriter::new();
+    write_nameless(&mut forged_cd, Some(&forged));
+    let mut cr_forged = BufWriter::new();
+    cr_forged.write_i16(36);
+    cr_forged.write_varint(1);
+    cr_forged.write_varint(1); // stone (NOT sandstone!)
+    cr_forged.write_varint(1);
+    cr_forged.write_varint(0);
+    cr_forged.write_varint(0); // CUSTOM_DATA
+    cr_forged.write_byte_array(forged_cd.as_slice());
+    let PacketAction::Rewrite {
+        payload: cr_forged_out,
+        ..
+    } = translate_play_serverbound(
+        &reg,
+        1006,
+        Version::V1_21_11,
+        sb_creative_12111,
+        cr_forged.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut rfo = BufReader::new(&cr_forged_out);
+    assert_eq!(rfo.read_i16().unwrap(), 36);
+    assert_eq!(rfo.read_varint().unwrap(), 1);
+    assert_eq!(
+        rfo.read_varint().unwrap(),
+        mappings::remap_item_o2n(1, Version::V1_21_11)
+    ); // stays stone, NOT sulfur!
+    assert_eq!(rfo.read_varint().unwrap(), 0);
+    assert_eq!(rfo.read_varint().unwrap(), 0);
+    assert_eq!(rfo.remaining(), 0);
+
+    // 7) 1.21.4 CONTAINER_CLICK (full Slot) and SET_CREATIVE_MODE_SLOT with UNBREAKABLE + sulfur
+    let PacketAction::Rewrite {
+        payload: cb_1214, ..
+    } = translate_play_clientbound(
+        &reg,
+        1007,
+        Version::V1_21_4,
+        cb_play::CONTAINER_SET_SLOT,
+        &sulfur_slot,
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut r4 = BufReader::new(&cb_1214);
+    let _ = (
+        r4.read_varint().unwrap(),
+        r4.read_varint().unwrap(),
+        r4.read_i16().unwrap(),
+    );
+    let raw_slot_1214 = r4.read_remaining();
+    let mut click_1214 = BufWriter::new();
+    click_1214.write_varint(0);
+    click_1214.write_varint(1);
+    click_1214.write_i16(36);
+    click_1214.write_i8(0);
+    click_1214.write_varint(0);
+    click_1214.write_varint(0); // 0 changed slots
+    click_1214.write_bytes(raw_slot_1214); // carried_item = 1.21.4 sulfur stand-in
+    let sb_click_1214 = client_sb_packet_id(Version::V1_21_4, sb_play::CONTAINER_CLICK);
+    let PacketAction::Rewrite {
+        payload: clk_1214_out,
+        ..
+    } = translate_play_serverbound(
+        &reg,
+        1007,
+        Version::V1_21_4,
+        sb_click_1214,
+        click_1214.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite");
+    };
+    let mut r4c = BufReader::new(&clk_1214_out);
+    let _ = (
+        r4c.read_varint().unwrap(),
+        r4c.read_varint().unwrap(),
+        r4c.read_i16().unwrap(),
+        r4c.read_i8().unwrap(),
+        r4c.read_varint().unwrap(),
+        r4c.read_varint().unwrap(),
+    );
+    assert!(r4c.read_bool().unwrap());
+    assert_eq!(r4c.read_varint().unwrap(), sulfur_26_4); // restored sulfur from 1.21.4 click!
+    assert_eq!(r4c.read_varint().unwrap(), 1);
+    assert_eq!(r4c.read_varint().unwrap(), 0);
+    assert_eq!(r4c.read_varint().unwrap(), 0);
+    assert_eq!(r4c.remaining(), 0);
 }

@@ -31,11 +31,12 @@ Download `pumpkinvia.wasm` from the latest **[GitHub Releases](https://github.co
 
 - **WebAssembly component (`wasm32-wasip3`)**: `pumpkinvia.wasm` (sandboxed via Wasmtime, supports unload/reload).
 
-## Newer Item Resource Pack (`1.21.4` – `26.3`, Opt-In)
+## Newer Item Preservation & Opt-In Resource Pack (`1.21.4` – `26.3`)
 
-**Disabled by default.** When enabled, PumpkinVia offers a resource pack containing newer (`1.21.5`–`26.4`) item models, textures, worn armor equipment layers, and official item names to older clients (`1.21.4`–`26.3`), and attaches `minecraft:item_model` (plus optional `minecraft:item_name` and worn `minecraft:equippable`) to downgraded items without touching items that already exist natively on that version or items with explicit custom models/names.
+- **Always-on lossless item preservation:** When an older client (`1.21.4`–`26.3`) receives any newer item that does not exist in its version (such as `minecraft:sulfur` shown as `sandstone` on `1.21.11`, or any of the 301 items added in `1.21.5`–`26.4`), PumpkinVia automatically tags the stand-in item with a compact `PumpkinVia` entry in `minecraft:custom_data` (and a fallback `minecraft:item_name`, configurable via `inject_item_names`). This prevents stand-in items from stacking with unrelated vanilla items, preserves the real `26.4` item ID and incompatible/nested components across Creative mode (`SET_CREATIVE_MODE_SLOT`) and Survival/chest clicks (`CONTAINER_CLICK` via `HashOps` CRC-32C tracking), and strips all temporary metadata cleanly before reaching the server—so switching back to a newer version always shows the original item intact.
+- **Opt-in resource pack (disabled by default):** When enabled, PumpkinVia offers a resource pack containing newer (`1.21.5`–`26.4`) item models, textures, worn armor equipment layers, and official item names to older clients (`1.21.4`–`26.3`), and attaches `minecraft:item_model` (plus worn `minecraft:equippable`) to downgraded items without touching native items or items with explicit custom models/names.
 
-No Mojang assets are bundled in this repository or in plugin releases. To enable it:
+No Mojang assets are bundled in this repository or in plugin releases. To enable the optional resource pack:
 
 1. Generate the resource pack `.zip` directly from Mojang's official `26.4.1` client JAR:
    ```bash

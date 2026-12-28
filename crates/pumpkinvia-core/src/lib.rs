@@ -26,7 +26,9 @@ pub use pack::{
     DEFAULT_CONFIG_TOML, ITEM_PACK_NAMESPACE, ItemPackOptions, ResolvedItemPack,
     ResourcePackConfig, VersionPackOverride,
 };
-pub use state::{ConnRegistry, ConnState, ExtraPacket, PacketAction, PrePlayState, Version};
+pub use state::{
+    ConnRegistry, ConnState, ExtraPacket, HashedItemEntry, PacketAction, PrePlayState, Version,
+};
 
 const fn preplay_packet_state(state: PrePlayState) -> PacketState {
     match state {

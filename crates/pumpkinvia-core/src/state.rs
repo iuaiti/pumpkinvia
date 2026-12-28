@@ -128,6 +128,24 @@ impl DimensionInfo {
     }
 }
 
+/// Maximum number of client `custom_data` CRC-32C hashes remembered per connection for
+/// 1.21.5+ `CONTAINER_CLICK` (`HashedSlot`) restoration.
+pub const MAX_HASHED_ITEMS: usize = 512;
+
+/// Remembered mapping from a client-side `custom_data` CRC-32C hash to the real 26.4 item
+/// identity and synthetic component mask so `CONTAINER_CLICK` (`HashedSlot`) matches the
+/// server's real `ItemStack` without resyncing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HashedItemEntry {
+    pub real_item_id_26_4: i32,
+    pub client_item_id: i32,
+    pub had_orig_custom_data: bool,
+    pub orig_custom_data_hash: i32,
+    /// Bitmask of synthetic components added by PumpkinVia:
+    /// bit 0 (1): `ITEM_NAME`, bit 1 (2): `ITEM_MODEL`, bit 2 (4): `EQUIPPABLE`.
+    pub synthetic_mask: u8,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnState {
     pub version: Version,
@@ -155,6 +173,8 @@ pub struct ConnState {
     pub diag: ConnDiag,
     pub item_pack: Option<ResolvedItemPack>,
     pub item_pack_declined: bool,
+    pub inject_item_names: bool,
+    pub hashed_items: HashMap<i32, HashedItemEntry>,
 }
 
 impl ConnState {
@@ -183,21 +203,31 @@ impl ConnState {
             diag: ConnDiag::new(),
             item_pack: None,
             item_pack_declined: false,
+            inject_item_names: true,
+            hashed_items: HashMap::new(),
         }
     }
 
     #[must_use]
     pub fn item_pack_options(&self) -> ItemPackOptions {
-        if self.item_pack_declined {
-            return ItemPackOptions::DISABLED;
+        let inject_models = self.item_pack.is_some() && !self.item_pack_declined;
+        let inject_names = match &self.item_pack {
+            Some(pack) => pack.inject_item_names,
+            None => self.inject_item_names,
+        };
+        ItemPackOptions {
+            inject_models,
+            inject_names,
         }
-        match &self.item_pack {
-            Some(pack) => ItemPackOptions {
-                inject_models: true,
-                inject_names: pack.inject_item_names,
-            },
-            None => ItemPackOptions::DISABLED,
+    }
+
+    pub fn record_hashed_item(&mut self, client_custom_data_hash: i32, entry: HashedItemEntry) {
+        if self.hashed_items.len() >= MAX_HASHED_ITEMS
+            && !self.hashed_items.contains_key(&client_custom_data_hash)
+        {
+            self.hashed_items.clear();
         }
+        self.hashed_items.insert(client_custom_data_hash, entry);
     }
 
     pub fn set_dimension_by_id(&mut self, dim_id: i32) {
@@ -270,6 +300,7 @@ impl ConnRegistry {
         } else {
             None
         };
+        let inject_item_names = guard.2.inject_item_names;
         let map = &mut guard.1;
         if !map.contains_key(&conn_id) && map.len() >= 1024 {
             map.retain(|_, s| tick.saturating_sub(s.last_seen) <= 50_000);
@@ -286,12 +317,15 @@ impl ConnRegistry {
         let state = map.entry(conn_id).or_insert_with(|| {
             let mut s = ConnState::new(version);
             s.item_pack = resolved_pack.clone();
+            s.inject_item_names = inject_item_names;
             s
         });
         if state.version != version {
             state.version = version;
             state.item_pack = resolved_pack;
             state.item_pack_declined = false;
+            state.inject_item_names = inject_item_names;
+            state.hashed_items.clear();
         }
         state.last_seen = tick;
         f(state)

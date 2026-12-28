@@ -142,7 +142,7 @@ pub fn translate_serverbound(
                 extras: Vec::new(),
             })
         }
-        sb_play::CONTAINER_CLICK => translate_container_click(target_id, payload, from),
+        sb_play::CONTAINER_CLICK => translate_container_click(target_id, payload, conn),
         sb_play::CUSTOM_PAYLOAD if mod_list_exceeds_26_4_1_caps(payload) => {
             Ok(PacketAction::Cancel { extras: Vec::new() })
         }
@@ -432,8 +432,9 @@ fn translate_sign_update(
 fn translate_container_click(
     target_id: i32,
     payload: &[u8],
-    from: Version,
+    conn: &ConnState,
 ) -> Result<PacketAction, CodecError> {
+    let from = conn.version;
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(r.read_varint()?); // sync_id
@@ -449,13 +450,13 @@ fn translate_container_click(
         if from <= Version::V1_21_4 {
             items::translate_slot_to_hashed_26_4(&mut r, &mut w)?;
         } else {
-            items::translate_hashed_slot_o2n(&mut r, &mut w, from)?;
+            items::translate_hashed_slot_o2n_with_cache(&mut r, &mut w, from, &conn.hashed_items)?;
         }
     }
     if from <= Version::V1_21_4 {
         items::translate_slot_to_hashed_26_4(&mut r, &mut w)?;
     } else {
-        items::translate_hashed_slot_o2n(&mut r, &mut w, from)?;
+        items::translate_hashed_slot_o2n_with_cache(&mut r, &mut w, from, &conn.hashed_items)?;
     }
     Ok(PacketAction::Rewrite {
         packet_id: target_id,

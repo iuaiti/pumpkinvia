@@ -1,16 +1,138 @@
+use std::collections::HashMap;
+
 use crate::codec::{BufReader, BufWriter, CodecError};
 use crate::generated::ids::comp_26_4;
 use crate::generated::newer_items::NewerItemInfo;
 use crate::mappings;
-use crate::nbt::{NbtTag, read_nameless, write_nameless};
+use crate::nbt::{self, NbtTag, read_nameless, write_nameless};
 use crate::pack::{self, ITEM_PACK_NAMESPACE, ItemPackOptions};
-use crate::state::Version;
+use crate::state::{ConnState, HashedItemEntry, Version};
 use crate::text;
+
+/// Key inside `minecraft:custom_data` used by PumpkinVia to preserve downgraded newer item
+/// identities and incompatible 26.4 components across client roundtrips (always enabled).
+pub const PV_CUSTOM_DATA_KEY: &str = "PumpkinVia";
+const PV_ITEM_ID_KEY: &str = "id";
+const PV_FLAGS_KEY: &str = "s";
+const PV_BACKUP_KEY: &str = "b";
+
+const PV_FLAG_CREATED_CUSTOM_DATA: u8 = 1 << 0;
+const PV_FLAG_ADDED_ITEM_NAME: u8 = 1 << 1;
+const PV_FLAG_ADDED_ITEM_MODEL: u8 = 1 << 2;
+const PV_FLAG_ADDED_EQUIPPABLE: u8 = 1 << 3;
+
+const SYNTH_MASK_ITEM_NAME: u8 = 1 << 0;
+const SYNTH_MASK_ITEM_MODEL: u8 = 1 << 1;
+const SYNTH_MASK_EQUIPPABLE: u8 = 1 << 2;
+
+const PV_BACKUP_VERSION: u8 = 1;
+const MAX_BACKUP_BYTES: usize = 32 * 1024;
 
 #[derive(Clone)]
 struct RawComponent {
     id_26_4: i32,
     bytes: Vec<u8>,
+}
+
+struct ComponentBackup {
+    dropped_added: Vec<(i32, Vec<u8>)>,
+    dropped_removed: Vec<i32>,
+    rewritten: Vec<(i32, u32, Vec<u8>)>,
+}
+
+struct CreativeComp {
+    cid_26_4: i32,
+    raw_crc: u32,
+    client_bytes: Vec<u8>,
+    bytes_26_4: Option<Vec<u8>>,
+}
+
+#[inline]
+fn is_lossy_item(item_id_26_4: i32, mapped_item: i32, target: Version) -> bool {
+    if target >= Version::V26_4 || item_id_26_4 <= 0 {
+        return false;
+    }
+    if pack::lookup_missing_item(item_id_26_4, target).is_some() {
+        return true;
+    }
+    mapped_item >= 0 && mappings::remap_item_o2n(mapped_item, target) != item_id_26_4
+}
+
+fn encode_component_backup(
+    dropped_added: &[(i32, Vec<u8>)],
+    dropped_removed: &[i32],
+    rewritten: &[(i32, u32, Vec<u8>)],
+) -> Option<Vec<i8>> {
+    let mut w = BufWriter::with_capacity(64);
+    w.write_u8(PV_BACKUP_VERSION);
+    w.write_varint(dropped_added.len() as i32);
+    for (cid, bytes) in dropped_added {
+        w.write_varint(*cid);
+        w.write_byte_array(bytes);
+    }
+    w.write_varint(dropped_removed.len() as i32);
+    for cid in dropped_removed {
+        w.write_varint(*cid);
+    }
+    w.write_varint(rewritten.len() as i32);
+    for (cid, client_crc, bytes) in rewritten {
+        w.write_varint(*cid);
+        w.write_u32(*client_crc);
+        w.write_byte_array(bytes);
+    }
+    let raw = w.into_vec();
+    if raw.len() > MAX_BACKUP_BYTES {
+        return None;
+    }
+    Some(raw.into_iter().map(|b| b as i8).collect())
+}
+
+fn decode_component_backup(raw_i8: &[i8]) -> Option<ComponentBackup> {
+    if raw_i8.len() > MAX_BACKUP_BYTES {
+        return None;
+    }
+    let raw: Vec<u8> = raw_i8.iter().map(|&b| b as u8).collect();
+    let mut r = BufReader::new(&raw);
+    if r.read_u8().ok()? != PV_BACKUP_VERSION {
+        return None;
+    }
+    let da_len = r.read_varint_len("pv_da").ok()?;
+    if da_len > 256 {
+        return None;
+    }
+    let mut dropped_added = Vec::with_capacity(da_len);
+    for _ in 0..da_len {
+        let cid = r.read_varint().ok()?;
+        let bytes = r.read_byte_array().ok()?;
+        dropped_added.push((cid, bytes));
+    }
+    let dr_len = r.read_varint_len("pv_dr").ok()?;
+    if dr_len > 256 {
+        return None;
+    }
+    let mut dropped_removed = Vec::with_capacity(dr_len);
+    for _ in 0..dr_len {
+        dropped_removed.push(r.read_varint().ok()?);
+    }
+    let rw_len = r.read_varint_len("pv_rw").ok()?;
+    if rw_len > 256 {
+        return None;
+    }
+    let mut rewritten = Vec::with_capacity(rw_len);
+    for _ in 0..rw_len {
+        let cid = r.read_varint().ok()?;
+        let crc = r.read_u32().ok()?;
+        let bytes = r.read_byte_array().ok()?;
+        rewritten.push((cid, crc, bytes));
+    }
+    if r.remaining() != 0 {
+        return None;
+    }
+    Some(ComponentBackup {
+        dropped_added,
+        dropped_removed,
+        rewritten,
+    })
 }
 
 type DirectSoundEvent = (String, Option<f32>);
@@ -989,9 +1111,10 @@ fn write_component_for_target(
     hidden_flags_1_21_4: &[i32],
     pack_opts: ItemPackOptions,
     w: &mut BufWriter,
-) -> Result<(), CodecError> {
+) -> Result<bool, CodecError> {
     let mut r = BufReader::new(raw);
     let show_in_tooltip = !hidden_flags_1_21_4.contains(&comp_id);
+    let mut lossy = false;
     match comp_id {
         comp_26_4::UNBREAKABLE => {
             if target <= Version::V1_21_4 {
@@ -1127,7 +1250,7 @@ fn write_component_for_target(
                     w.write_varint(filtered_exact.len() as i32);
                     for (cid, mapped, bytes) in filtered_exact {
                         w.write_varint(mapped);
-                        write_component_for_target(cid, &bytes, target, &[], pack_opts, w)?;
+                        let _ = write_component_for_target(cid, &bytes, target, &[], pack_opts, w)?;
                     }
                     w.write_varint(partial_ids.len() as i32);
                     for pid in partial_ids {
@@ -1157,6 +1280,8 @@ fn write_component_for_target(
                 let mapped_attr = mappings::remap_attribute(attr_id, target);
                 if mapped_attr >= 0 {
                     mods.push((mapped_attr, name, amount, op, slot, disp, disp_tag));
+                } else {
+                    lossy = true;
                 }
             }
             w.write_varint(mods.len() as i32);
@@ -1307,13 +1432,17 @@ fn write_component_for_target(
             }
         }
         comp_26_4::USE_REMAINDER => {
-            translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
+            if translate_item_template_n2o_inner(&mut r, w, target, pack_opts)? {
+                lossy = true;
+            }
         }
         comp_26_4::CHARGED_PROJECTILES | comp_26_4::BUNDLE_CONTENTS => {
             let len = r.read_varint_len("tpls")?;
             w.write_varint(len as i32);
             for _ in 0..len {
-                translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
+                if translate_item_template_n2o_inner(&mut r, w, target, pack_opts)? {
+                    lossy = true;
+                }
             }
         }
         comp_26_4::CONTAINER => {
@@ -1323,11 +1452,13 @@ fn write_component_for_target(
                 let has = r.read_bool()?;
                 if target >= Version::V26_1 {
                     w.write_bool(has);
-                    if has {
-                        translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
+                    if has && translate_item_template_n2o_inner(&mut r, w, target, pack_opts)? {
+                        lossy = true;
                     }
                 } else if has {
-                    translate_item_template_n2o_with_pack(&mut r, w, target, pack_opts)?;
+                    if translate_item_template_n2o_inner(&mut r, w, target, pack_opts)? {
+                        lossy = true;
+                    }
                 } else {
                     w.write_varint(0);
                 }
@@ -1347,7 +1478,9 @@ fn write_component_for_target(
                     w.write_bool(s.is_some());
                     if let Some(bytes) = s {
                         let mut sr = BufReader::new(bytes);
-                        translate_item_template_n2o_with_pack(&mut sr, w, target, pack_opts)?;
+                        if translate_item_template_n2o_inner(&mut sr, w, target, pack_opts)? {
+                            lossy = true;
+                        }
                     }
                 }
             } else {
@@ -1362,6 +1495,9 @@ fn write_component_for_target(
                         brick_26_4
                     };
                     let mapped = mappings::remap_item_n2o(raw_item, target);
+                    if s.is_some() && is_lossy_item(raw_item, mapped, target) {
+                        lossy = true;
+                    }
                     w.write_varint(if mapped >= 0 { mapped } else { 1 });
                 }
             }
@@ -1671,6 +1807,9 @@ fn write_component_for_target(
             if has_p {
                 let pid = r.read_varint()?;
                 let mapped = mappings::remap_potion(pid, target);
+                if mapped < 0 {
+                    lossy = true;
+                }
                 w.write_varint(if mapped >= 0 { mapped } else { 0 });
             }
             let has_c = r.read_bool()?;
@@ -1691,6 +1830,9 @@ fn write_component_for_target(
             for _ in 0..len {
                 let eid = r.read_varint()?;
                 let mapped = mappings::remap_mob_effect(eid, target);
+                if mapped < 0 {
+                    lossy = true;
+                }
                 w.write_varint(if mapped >= 0 { mapped } else { 0 });
                 w.write_varint(r.read_varint()?);
             }
@@ -1703,7 +1845,7 @@ fn write_component_for_target(
             w.write_bytes(raw);
         }
     }
-    Ok(())
+    Ok(lossy)
 }
 
 fn write_synthetic_equippable(slot_id: u8, asset: &str, target: Version) -> Vec<u8> {
@@ -1731,13 +1873,78 @@ fn write_synthetic_equippable(slot_id: u8, asset: &str, target: Version) -> Vec<
     w.into_vec()
 }
 
+fn write_synthetic_item_name(item_name: &str) -> Vec<u8> {
+    let mut tag = NbtTag::empty_compound();
+    tag.insert(
+        "translate",
+        NbtTag::String(format!("{ITEM_PACK_NAMESPACE}.item.{item_name}")),
+    );
+    tag.insert(
+        "fallback",
+        NbtTag::String(pack::display_name_for_item(item_name)),
+    );
+    let mut nw = BufWriter::with_capacity(64);
+    write_nameless(&mut nw, Some(&tag));
+    nw.into_vec()
+}
+
+fn attach_pumpkinvia_marker(
+    out_added: &mut Vec<(i32, Vec<u8>)>,
+    orig_item_id: Option<i32>,
+    mut pv_flags: u8,
+    backup_bytes: Option<Vec<i8>>,
+) -> (bool, i32, i32) {
+    let mut pv_tag = NbtTag::empty_compound();
+    if let Some(id) = orig_item_id {
+        pv_tag.insert(PV_ITEM_ID_KEY, NbtTag::Int(id));
+    }
+    if let Some(backup) = backup_bytes {
+        pv_tag.insert(PV_BACKUP_KEY, NbtTag::ByteArray(backup));
+    }
+
+    if let Some(cd_pos) = out_added
+        .iter()
+        .rposition(|(cid, _)| *cid == comp_26_4::CUSTOM_DATA)
+    {
+        let mut cd_tag = read_nameless(&mut BufReader::new(&out_added[cd_pos].1))
+            .ok()
+            .flatten()
+            .filter(|t| t.as_compound().is_some())
+            .unwrap_or_else(NbtTag::empty_compound);
+        let orig_hash = nbt::hash_ops_nbt(&cd_tag) as i32;
+        pv_tag.insert(PV_FLAGS_KEY, NbtTag::Byte(pv_flags as i8));
+        cd_tag.insert(PV_CUSTOM_DATA_KEY, pv_tag);
+        let client_hash = nbt::hash_ops_nbt(&cd_tag) as i32;
+        let mut cw = BufWriter::with_capacity(out_added[cd_pos].1.len() + 36);
+        write_nameless(&mut cw, Some(&cd_tag));
+        out_added[cd_pos].1 = cw.into_vec();
+        (true, orig_hash, client_hash)
+    } else {
+        pv_flags |= PV_FLAG_CREATED_CUSTOM_DATA;
+        pv_tag.insert(PV_FLAGS_KEY, NbtTag::Byte(pv_flags as i8));
+        let mut cd_tag = NbtTag::empty_compound();
+        cd_tag.insert(PV_CUSTOM_DATA_KEY, pv_tag);
+        let client_hash = nbt::hash_ops_nbt(&cd_tag) as i32;
+        let mut cw = BufWriter::with_capacity(48);
+        write_nameless(&mut cw, Some(&cd_tag));
+        out_added.push((comp_26_4::CUSTOM_DATA, cw.into_vec()));
+        (false, 0, client_hash)
+    }
+}
+
+struct PatchItemMeta {
+    item_id_26_4: i32,
+    mapped_item: i32,
+}
+
 fn translate_component_patch_n2o(
     r: &mut BufReader<'_>,
     w: &mut BufWriter,
     target: Version,
-    item_id_26_4: i32,
+    meta: PatchItemMeta,
     pack_opts: ItemPackOptions,
-) -> Result<(), CodecError> {
+    hashed_out: Option<&mut Option<(i32, HashedItemEntry)>>,
+) -> Result<bool, CodecError> {
     let add_count = r.read_varint_len("comp_add")?;
     let rem_count = r.read_varint_len("comp_rem")?;
 
@@ -1782,6 +1989,7 @@ fn translate_component_patch_n2o(
     }
 
     let mut removed = Vec::with_capacity(rem_count);
+    let mut dropped_removed: Vec<i32> = Vec::new();
     for _ in 0..rem_count {
         let cid = r.read_varint()?;
         match cid {
@@ -1793,16 +2001,20 @@ fn translate_component_patch_n2o(
         let mapped = mappings::remap_data_component_n2o(cid, target);
         if mapped >= 0 {
             removed.push(mapped);
+        } else {
+            dropped_removed.push(cid);
         }
     }
 
     // Build output added list after filtering unmapped components
-    let mut out_added: Vec<(i32, Vec<u8>)> = Vec::with_capacity(added.len() + 5);
+    let mut out_added: Vec<(i32, Vec<u8>)> = Vec::with_capacity(added.len() + 6);
+    let mut dropped_added: Vec<(i32, Vec<u8>)> = Vec::new();
+    let mut rewritten_backup: Vec<(i32, u32, Vec<u8>)> = Vec::new();
     for entry in added {
         let mapped = mappings::remap_data_component_n2o(entry.id_26_4, target);
         if mapped >= 0 {
             let mut cbuf = BufWriter::new();
-            write_component_for_target(
+            let lossy = write_component_for_target(
                 entry.id_26_4,
                 &entry.bytes,
                 target,
@@ -1810,14 +2022,28 @@ fn translate_component_patch_n2o(
                 pack_opts,
                 &mut cbuf,
             )?;
-            out_added.push((mapped, cbuf.into_vec()));
+            let out_bytes = cbuf.into_vec();
+            if lossy {
+                let client_crc = nbt::crc32c(&out_bytes);
+                rewritten_backup.push((entry.id_26_4, client_crc, entry.bytes));
+            }
+            out_added.push((mapped, out_bytes));
+        } else {
+            dropped_added.push((entry.id_26_4, entry.bytes));
         }
     }
 
-    if pack_opts.inject_models
-        && let Some(info) = pack::lookup_missing_item(item_id_26_4, target)
-    {
-        if !has_item_model {
+    let missing_info = pack::lookup_missing_item(meta.item_id_26_4, target);
+    let lossy_item = is_lossy_item(meta.item_id_26_4, meta.mapped_item, target);
+    let has_backup =
+        !dropped_added.is_empty() || !dropped_removed.is_empty() || !rewritten_backup.is_empty();
+    let needs_marker = lossy_item || has_backup;
+
+    let mut pv_flags: u8 = 0;
+    let mut synthetic_mask: u8 = 0;
+
+    if let Some(info) = missing_info {
+        if pack_opts.inject_models && !has_item_model {
             let mapped_model_cid =
                 mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
             if mapped_model_cid >= 0 {
@@ -1825,26 +2051,20 @@ fn translate_component_patch_n2o(
                     BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
                 mw.write_string(&format!("{ITEM_PACK_NAMESPACE}:{}", info.name));
                 out_added.push((mapped_model_cid, mw.into_vec()));
+                pv_flags |= PV_FLAG_ADDED_ITEM_MODEL;
+                synthetic_mask |= SYNTH_MASK_ITEM_MODEL;
             }
         }
         if pack_opts.inject_names && !has_item_name {
             let mapped_name_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_NAME, target);
             if mapped_name_cid >= 0 {
-                let mut tag = NbtTag::empty_compound();
-                tag.insert(
-                    "translate",
-                    NbtTag::String(format!("{ITEM_PACK_NAMESPACE}.item.{}", info.name)),
-                );
-                tag.insert(
-                    "fallback",
-                    NbtTag::String(pack::display_name_for_item(info.name)),
-                );
-                let mut nw = BufWriter::with_capacity(64);
-                write_nameless(&mut nw, Some(&tag));
-                out_added.push((mapped_name_cid, nw.into_vec()));
+                out_added.push((mapped_name_cid, write_synthetic_item_name(info.name)));
+                pv_flags |= PV_FLAG_ADDED_ITEM_NAME;
+                synthetic_mask |= SYNTH_MASK_ITEM_NAME;
             }
         }
-        if let Some((slot_id, asset)) = info.worn
+        if pack_opts.inject_models
+            && let Some((slot_id, asset)) = info.worn
             && !has_equippable
         {
             let mapped_eq_cid = mappings::remap_data_component_n2o(comp_26_4::EQUIPPABLE, target);
@@ -1853,7 +2073,38 @@ fn translate_component_patch_n2o(
                     mapped_eq_cid,
                     write_synthetic_equippable(slot_id, asset, target),
                 ));
+                pv_flags |= PV_FLAG_ADDED_EQUIPPABLE;
+                synthetic_mask |= SYNTH_MASK_EQUIPPABLE;
             }
+        }
+    }
+
+    if needs_marker {
+        let backup_bytes = if has_backup {
+            encode_component_backup(&dropped_added, &dropped_removed, &rewritten_backup)
+        } else {
+            None
+        };
+        let (had_orig_cd, orig_cd_hash, client_cd_hash) = attach_pumpkinvia_marker(
+            &mut out_added,
+            lossy_item.then_some(meta.item_id_26_4),
+            pv_flags,
+            backup_bytes,
+        );
+        if let Some(slot_record) = hashed_out
+            && meta.mapped_item >= 0
+            && target >= Version::V1_21_5
+        {
+            *slot_record = Some((
+                client_cd_hash,
+                HashedItemEntry {
+                    real_item_id_26_4: meta.item_id_26_4,
+                    client_item_id: meta.mapped_item,
+                    had_orig_custom_data: had_orig_cd,
+                    orig_custom_data_hash: orig_cd_hash,
+                    synthetic_mask,
+                },
+            ));
         }
     }
 
@@ -1875,7 +2126,7 @@ fn translate_component_patch_n2o(
     for cid in removed {
         w.write_varint(cid);
     }
-    Ok(())
+    Ok(needs_marker)
 }
 
 /// Translates a 26.4 `Slot` (`count`, then if `> 0`: `item_id, add, rem, ...`) to `target`.
@@ -1902,11 +2153,64 @@ pub fn translate_slot_n2o_with_pack(
     let item_id = r.read_varint()?;
     let mapped_item = mappings::remap_item_n2o(item_id, target);
     let mut patch_buf = BufWriter::new();
-    translate_component_patch_n2o(r, &mut patch_buf, target, item_id, pack_opts)?;
+    let _ = translate_component_patch_n2o(
+        r,
+        &mut patch_buf,
+        target,
+        PatchItemMeta {
+            item_id_26_4: item_id,
+            mapped_item,
+        },
+        pack_opts,
+        None,
+    )?;
 
     if mapped_item < 0 {
         w.write_varint(0);
         return Ok(());
+    }
+    w.write_varint(count);
+    w.write_varint(mapped_item);
+    w.write_bytes(patch_buf.as_slice());
+    Ok(())
+}
+
+/// Translates a 26.4 `Slot` for an inventory/container packet and records any PumpkinVia
+/// `custom_data` CRC-32C hash into `conn.hashed_items` for 1.21.5+ `CONTAINER_CLICK` restoration.
+pub fn translate_slot_n2o_tracked(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    conn: &mut ConnState,
+) -> Result<(), CodecError> {
+    let count = r.read_varint()?;
+    if count <= 0 {
+        w.write_varint(0);
+        return Ok(());
+    }
+    let target = conn.version;
+    let pack_opts = conn.item_pack_options();
+    let item_id = r.read_varint()?;
+    let mapped_item = mappings::remap_item_n2o(item_id, target);
+    let mut patch_buf = BufWriter::new();
+    let mut hashed_rec = None;
+    let _ = translate_component_patch_n2o(
+        r,
+        &mut patch_buf,
+        target,
+        PatchItemMeta {
+            item_id_26_4: item_id,
+            mapped_item,
+        },
+        pack_opts,
+        Some(&mut hashed_rec),
+    )?;
+
+    if mapped_item < 0 {
+        w.write_varint(0);
+        return Ok(());
+    }
+    if let Some((hash, entry)) = hashed_rec {
+        conn.record_hashed_item(hash, entry);
     }
     w.write_varint(count);
     w.write_varint(mapped_item);
@@ -1932,11 +2236,31 @@ pub fn translate_item_template_n2o_with_pack(
     target: Version,
     pack_opts: ItemPackOptions,
 ) -> Result<(), CodecError> {
+    let _ = translate_item_template_n2o_inner(r, w, target, pack_opts)?;
+    Ok(())
+}
+
+fn translate_item_template_n2o_inner(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    target: Version,
+    pack_opts: ItemPackOptions,
+) -> Result<bool, CodecError> {
     let item_id = r.read_varint()?;
     let count = r.read_varint()?;
     let mapped_item = mappings::remap_item_n2o(item_id, target);
     let mut patch_buf = BufWriter::new();
-    translate_component_patch_n2o(r, &mut patch_buf, target, item_id, pack_opts)?;
+    let preserved = translate_component_patch_n2o(
+        r,
+        &mut patch_buf,
+        target,
+        PatchItemMeta {
+            item_id_26_4: item_id,
+            mapped_item,
+        },
+        pack_opts,
+        None,
+    )?;
 
     let safe_item = if mapped_item >= 0 { mapped_item } else { 1 }; // stone fallback
     if target >= Version::V26_1 {
@@ -1947,7 +2271,7 @@ pub fn translate_item_template_n2o_with_pack(
         w.write_varint(safe_item);
     }
     w.write_bytes(patch_buf.as_slice());
-    Ok(())
+    Ok(preserved)
 }
 
 pub fn translate_opt_item_template_n2o(
@@ -1987,7 +2311,8 @@ pub fn translate_item_cost_n2o(
     translate_item_cost_n2o_with_pack(r, w, target, ItemPackOptions::DISABLED)
 }
 
-/// Translates a 26.4 `ItemCost` to `target` with optional opt-in newer-item pack injection.
+/// Translates a 26.4 `ItemCost` to `target` with optional opt-in newer-item pack injection
+/// and matching PumpkinVia preservation components so villager trade matching stays exact.
 pub fn translate_item_cost_n2o_with_pack(
     r: &mut BufReader<'_>,
     w: &mut BufWriter,
@@ -2000,14 +2325,16 @@ pub fn translate_item_cost_n2o_with_pack(
     let mut comps = Vec::with_capacity(comp_count);
     let mut has_item_model = false;
     let mut has_item_name = false;
+    let mut has_equippable = false;
     for _ in 0..comp_count {
         let cid = r.read_varint()?;
         let mut tmp = BufWriter::new();
         read_write_component_default(r, &mut tmp, cid)?;
-        if cid == comp_26_4::ITEM_MODEL {
-            has_item_model = true;
-        } else if cid == comp_26_4::ITEM_NAME || cid == comp_26_4::CUSTOM_NAME {
-            has_item_name = true;
+        match cid {
+            comp_26_4::ITEM_MODEL => has_item_model = true,
+            comp_26_4::ITEM_NAME | comp_26_4::CUSTOM_NAME => has_item_name = true,
+            comp_26_4::EQUIPPABLE => has_equippable = true,
+            _ => {}
         }
         comps.push((cid, tmp.into_vec()));
     }
@@ -2016,19 +2343,31 @@ pub fn translate_item_cost_n2o_with_pack(
     w.write_varint(if mapped_item >= 0 { mapped_item } else { 1 });
     w.write_varint(count);
 
-    let mut out_comps = Vec::with_capacity(comps.len() + 2);
+    let mut out_comps = Vec::with_capacity(comps.len() + 4);
+    let mut dropped_added: Vec<(i32, Vec<u8>)> = Vec::new();
+    let mut rewritten_backup: Vec<(i32, u32, Vec<u8>)> = Vec::new();
     for (cid, bytes) in comps {
         let mapped = mappings::remap_data_component_n2o(cid, target);
         if mapped >= 0 {
             let mut cbuf = BufWriter::new();
-            write_component_for_target(cid, &bytes, target, &[], pack_opts, &mut cbuf)?;
-            out_comps.push((mapped, cbuf.into_vec()));
+            let lossy = write_component_for_target(cid, &bytes, target, &[], pack_opts, &mut cbuf)?;
+            let out_bytes = cbuf.into_vec();
+            if lossy {
+                rewritten_backup.push((cid, nbt::crc32c(&out_bytes), bytes));
+            }
+            out_comps.push((mapped, out_bytes));
+        } else {
+            dropped_added.push((cid, bytes));
         }
     }
-    if pack_opts.inject_models
-        && let Some(info) = pack::lookup_missing_item(item_id, target)
-    {
-        if !has_item_model {
+
+    let missing_info = pack::lookup_missing_item(item_id, target);
+    let lossy_item = is_lossy_item(item_id, mapped_item, target);
+    let has_backup = !dropped_added.is_empty() || !rewritten_backup.is_empty();
+    let mut pv_flags: u8 = 0;
+
+    if let Some(info) = missing_info {
+        if pack_opts.inject_models && !has_item_model {
             let mapped_model_cid =
                 mappings::remap_data_component_n2o(comp_26_4::ITEM_MODEL, target);
             if mapped_model_cid >= 0 {
@@ -2036,26 +2375,45 @@ pub fn translate_item_cost_n2o_with_pack(
                     BufWriter::with_capacity(ITEM_PACK_NAMESPACE.len() + 2 + info.name.len());
                 mw.write_string(&format!("{ITEM_PACK_NAMESPACE}:{}", info.name));
                 out_comps.push((mapped_model_cid, mw.into_vec()));
+                pv_flags |= PV_FLAG_ADDED_ITEM_MODEL;
             }
         }
         if pack_opts.inject_names && !has_item_name {
             let mapped_name_cid = mappings::remap_data_component_n2o(comp_26_4::ITEM_NAME, target);
             if mapped_name_cid >= 0 {
-                let mut tag = NbtTag::empty_compound();
-                tag.insert(
-                    "translate",
-                    NbtTag::String(format!("{ITEM_PACK_NAMESPACE}.item.{}", info.name)),
-                );
-                tag.insert(
-                    "fallback",
-                    NbtTag::String(pack::display_name_for_item(info.name)),
-                );
-                let mut nw = BufWriter::with_capacity(64);
-                write_nameless(&mut nw, Some(&tag));
-                out_comps.push((mapped_name_cid, nw.into_vec()));
+                out_comps.push((mapped_name_cid, write_synthetic_item_name(info.name)));
+                pv_flags |= PV_FLAG_ADDED_ITEM_NAME;
+            }
+        }
+        if pack_opts.inject_models
+            && let Some((slot_id, asset)) = info.worn
+            && !has_equippable
+        {
+            let mapped_eq_cid = mappings::remap_data_component_n2o(comp_26_4::EQUIPPABLE, target);
+            if mapped_eq_cid >= 0 {
+                out_comps.push((
+                    mapped_eq_cid,
+                    write_synthetic_equippable(slot_id, asset, target),
+                ));
+                pv_flags |= PV_FLAG_ADDED_EQUIPPABLE;
             }
         }
     }
+
+    if lossy_item || has_backup {
+        let backup_bytes = if has_backup {
+            encode_component_backup(&dropped_added, &[], &rewritten_backup)
+        } else {
+            None
+        };
+        let _ = attach_pumpkinvia_marker(
+            &mut out_comps,
+            lossy_item.then_some(item_id),
+            pv_flags,
+            backup_bytes,
+        );
+    }
+
     w.write_varint(out_comps.len() as i32);
     for (cid, bytes) in out_comps {
         w.write_varint(cid);
@@ -2070,6 +2428,18 @@ pub fn translate_hashed_slot_o2n(
     w: &mut BufWriter,
     from: Version,
 ) -> Result<(), CodecError> {
+    let empty = HashMap::new();
+    translate_hashed_slot_o2n_with_cache(r, w, from, &empty)
+}
+
+/// Converts a 1.21.5..26.3 Serverbound `HashedSlot` to 26.4 `HashedSlot`, restoring real
+/// 26.4 item IDs and stripping synthetic PumpkinVia component hashes using `hashed_items`.
+pub fn translate_hashed_slot_o2n_with_cache(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    from: Version,
+    hashed_items: &HashMap<i32, HashedItemEntry>,
+) -> Result<(), CodecError> {
     let present = r.read_bool()?;
     w.write_bool(present);
     if !present {
@@ -2077,9 +2447,7 @@ pub fn translate_hashed_slot_o2n(
     }
     let item_id = r.read_varint()?;
     let count = r.read_varint()?;
-    let mapped_item = mappings::remap_item_o2n(item_id, from);
-    w.write_varint(if mapped_item >= 0 { mapped_item } else { 0 });
-    w.write_varint(count);
+    let mut mapped_item = mappings::remap_item_o2n(item_id, from);
 
     let add_len = r.read_varint_len("hashed_add")?;
     let mut added = Vec::with_capacity(add_len);
@@ -2091,11 +2459,6 @@ pub fn translate_hashed_slot_o2n(
             added.push((mapped, hash));
         }
     }
-    w.write_varint(added.len() as i32);
-    for (cid, hash) in added {
-        w.write_varint(cid);
-        w.write_i32(hash);
-    }
 
     let rem_len = r.read_varint_len("hashed_rem")?;
     let mut removed = Vec::with_capacity(rem_len);
@@ -2105,6 +2468,51 @@ pub fn translate_hashed_slot_o2n(
         if mapped >= 0 {
             removed.push(mapped);
         }
+    }
+
+    if let Some(cd_pos) = added
+        .iter()
+        .rposition(|(cid, _)| *cid == comp_26_4::CUSTOM_DATA)
+    {
+        let cd_hash = added[cd_pos].1;
+        if let Some(&entry) = hashed_items.get(&cd_hash)
+            && entry.client_item_id == item_id
+        {
+            mapped_item = entry.real_item_id_26_4;
+            if entry.had_orig_custom_data {
+                added[cd_pos].1 = entry.orig_custom_data_hash;
+            } else {
+                added.remove(cd_pos);
+            }
+            if entry.synthetic_mask != 0 {
+                let mut drop_name = (entry.synthetic_mask & SYNTH_MASK_ITEM_NAME) != 0;
+                let mut drop_model = (entry.synthetic_mask & SYNTH_MASK_ITEM_MODEL) != 0;
+                let mut drop_eq = (entry.synthetic_mask & SYNTH_MASK_EQUIPPABLE) != 0;
+                added.retain(|(cid, _)| {
+                    if drop_name && *cid == comp_26_4::ITEM_NAME {
+                        drop_name = false;
+                        return false;
+                    }
+                    if drop_model && *cid == comp_26_4::ITEM_MODEL {
+                        drop_model = false;
+                        return false;
+                    }
+                    if drop_eq && *cid == comp_26_4::EQUIPPABLE {
+                        drop_eq = false;
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
+    }
+
+    w.write_varint(if mapped_item >= 0 { mapped_item } else { 0 });
+    w.write_varint(count);
+    w.write_varint(added.len() as i32);
+    for (cid, hash) in added {
+        w.write_varint(cid);
+        w.write_i32(hash);
     }
     w.write_varint(removed.len() as i32);
     for cid in removed {
@@ -2126,20 +2534,22 @@ pub fn translate_slot_to_hashed_26_4(
     let item_id = r.read_varint()?;
     let add_len = r.read_varint_len("slot1214_add")?;
     let rem_len = r.read_varint_len("slot1214_rem")?;
-    // For 1.21.4 serverbound click, consume full slot data if any and emit clean hashed slot
-    // (Pumpkin only checks item/count or empty for click validation when components are empty).
+
+    let mut mapped_item = mappings::remap_item_o2n(item_id, Version::V1_21_4);
     let mut rem_ids = Vec::with_capacity(rem_len);
     for _ in 0..add_len {
         let cid = r.read_varint()?;
         let mapped = mappings::remap_data_component_o2n(cid, Version::V1_21_4);
-        let mut dummy = BufWriter::new();
-        // Best-effort skip using 26.4 structure if same schema or bail cleanly
+        let mut tmp = BufWriter::new();
         if mapped >= 0 {
-            read_write_component_default(r, &mut dummy, mapped)?;
-        } else {
-            // Unbreakable/hide_tooltip/hide_additional_tooltip
-            if cid == 4 {
-                let _ = r.read_bool()?;
+            read_old_component_to_26_4(r, &mut tmp, mapped, Version::V1_21_4, 0)?;
+            if mapped == comp_26_4::CUSTOM_DATA
+                && let Ok(Some(cd_tag)) = read_nameless(&mut BufReader::new(tmp.as_slice()))
+                && let Some(pv) = cd_tag.get(PV_CUSTOM_DATA_KEY)
+                && let Some(orig_id) = pv.get_i32(PV_ITEM_ID_KEY)
+                && is_valid_restored_id(orig_id, item_id, Version::V1_21_4)
+            {
+                mapped_item = orig_id;
             }
         }
     }
@@ -2151,7 +2561,6 @@ pub fn translate_slot_to_hashed_26_4(
         }
     }
 
-    let mapped_item = mappings::remap_item_o2n(item_id, Version::V1_21_4);
     if mapped_item < 0 {
         w.write_bool(false);
         return Ok(());
@@ -2167,6 +2576,13 @@ pub fn translate_slot_to_hashed_26_4(
     Ok(())
 }
 
+#[inline]
+fn is_valid_restored_id(orig_id: i32, client_item_id: i32, from: Version) -> bool {
+    orig_id > 0
+        && mappings::remap_item_n2o(orig_id, from) == client_item_id
+        && mappings::remap_item_o2n(client_item_id, from) != orig_id
+}
+
 fn parse_synthetic_item_model(bytes: &[u8]) -> Option<&'static NewerItemInfo> {
     let mut r = BufReader::new(bytes);
     let model = r.read_string().ok()?;
@@ -2176,15 +2592,22 @@ fn parse_synthetic_item_model(bytes: &[u8]) -> Option<&'static NewerItemInfo> {
     pack::lookup_newer_item_by_name(bare)
 }
 
-fn is_synthetic_item_name(bytes: &[u8], item_name: &str) -> bool {
+fn is_synthetic_item_name(bytes: &[u8], expected_item_name: Option<&str>) -> bool {
     let mut r = BufReader::new(bytes);
     let Ok(Some(tag)) = read_nameless(&mut r) else {
         return false;
     };
-    tag.get_str("translate")
+    let Some(rest) = tag
+        .get_str("translate")
         .and_then(|s| s.strip_prefix(ITEM_PACK_NAMESPACE))
         .and_then(|s| s.strip_prefix(".item."))
-        == Some(item_name)
+    else {
+        return false;
+    };
+    match expected_item_name {
+        Some(expected) => rest == expected,
+        None => !rest.is_empty(),
+    }
 }
 
 fn is_synthetic_equippable(bytes: &[u8], asset: &str) -> bool {
@@ -2210,30 +2633,417 @@ fn is_synthetic_equippable(bytes: &[u8], asset: &str) -> bool {
         == Some(asset)
 }
 
-fn read_equippable_1_21_4(r: &mut BufReader<'_>, w: &mut BufWriter) -> Result<(), CodecError> {
-    w.write_varint(r.read_varint()?);
-    let (sr, sd) = read_sound_event_26_4(r)?;
-    write_sound_event_mapped(w, sr, &sd, Version::V26_3);
-    for _ in 0..2 {
-        let has = r.read_bool()?;
-        w.write_bool(has);
-        if has {
-            w.write_string(&r.read_string()?);
+fn copy_consume_effects_o2n(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    from: Version,
+) -> Result<(), CodecError> {
+    let len = r.read_varint_len("o2n_consume_effects")?;
+    w.write_varint(len as i32);
+    for _ in 0..len {
+        let ty = r.read_varint()?;
+        w.write_varint(ty);
+        match ty {
+            0 => {
+                copy_status_effects(r, w, Version::V26_3)?;
+                w.write_f32(r.read_f32()?);
+            }
+            1 => {
+                copy_idset_mapped(r, w, |id| id)?;
+            }
+            2 => {}
+            3 => {
+                w.write_f32(r.read_f32()?);
+                if from == Version::V26_3 {
+                    let _ = r.read_bool()?;
+                }
+            }
+            4 => {
+                let (raw, direct) = read_sound_event_26_4(r)?;
+                write_sound_event_mapped(w, raw, &direct, Version::V26_3);
+            }
+            other => {
+                return Err(CodecError::InvalidFormat(format!(
+                    "unknown o2n consume effect {other}"
+                )));
+            }
         }
-    }
-    let has_allowed = r.read_bool()?;
-    w.write_bool(has_allowed);
-    if has_allowed {
-        copy_idset_mapped(r, w, |id| id)?;
-    }
-    for _ in 0..3 {
-        w.write_bool(r.read_bool()?);
     }
     Ok(())
 }
 
+fn read_old_component_to_26_4(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    comp_26_4: i32,
+    from: Version,
+    depth: usize,
+) -> Result<(), CodecError> {
+    if depth > 8 {
+        return Err(CodecError::InvalidFormat("nested item depth".into()));
+    }
+    match comp_26_4 {
+        comp_26_4::UNBREAKABLE if from <= Version::V1_21_4 => {
+            let _show = r.read_bool()?;
+        }
+        comp_26_4::DYED_COLOR if from <= Version::V1_21_4 => {
+            w.write_i32(r.read_i32()?);
+            let _show = r.read_bool()?;
+        }
+        comp_26_4::ENCHANTMENTS | comp_26_4::STORED_ENCHANTMENTS if from <= Version::V1_21_4 => {
+            let len = r.read_varint_len("o2n_ench")?;
+            w.write_varint(len as i32);
+            for _ in 0..len {
+                w.write_varint(r.read_varint()?);
+                w.write_varint(r.read_varint()?);
+            }
+            let _show = r.read_bool()?;
+        }
+        comp_26_4::TOOLTIP_DISPLAY if from <= Version::V26_3 => {
+            w.write_bool(false); // 26.4 split_lines
+            w.write_bool(r.read_bool()?); // hide_tooltip
+            let len = r.read_varint_len("o2n_td_hidden")?;
+            let mut remapped = Vec::with_capacity(len);
+            for _ in 0..len {
+                let cid = r.read_varint()?;
+                let mapped = mappings::remap_data_component_o2n(cid, from);
+                if mapped >= 0 {
+                    remapped.push(mapped);
+                }
+            }
+            w.write_varint(remapped.len() as i32);
+            for cid in remapped {
+                w.write_varint(cid);
+            }
+        }
+        comp_26_4::EQUIPPABLE if from <= Version::V26_3 => {
+            w.write_varint(r.read_varint()?); // slot
+            let (sr, sd) = read_sound_event_26_4(r)?;
+            w.write_bool(true); // 26.4 has_equip_sound
+            write_sound_event_mapped(w, sr, &sd, Version::V26_3);
+            for _ in 0..2 {
+                let has = r.read_bool()?;
+                w.write_bool(has);
+                if has {
+                    w.write_string(&r.read_string()?);
+                }
+            }
+            let has_allowed = r.read_bool()?;
+            w.write_bool(has_allowed);
+            if has_allowed {
+                copy_idset_mapped(r, w, |id| id)?;
+            }
+            for _ in 0..3 {
+                w.write_bool(r.read_bool()?);
+            }
+            let equip_on_interact = if from >= Version::V1_21_5 {
+                r.read_bool()?
+            } else {
+                false
+            };
+            let can_be_sheared = if from >= Version::V1_21_6 {
+                r.read_bool()?
+            } else {
+                false
+            };
+            w.write_bool(equip_on_interact);
+            w.write_bool(can_be_sheared);
+            if from >= Version::V1_21_6 {
+                let (sh_raw, sh_dir) = read_sound_event_26_4(r)?;
+                w.write_bool(true);
+                write_sound_event_mapped(w, sh_raw, &sh_dir, Version::V26_3);
+            } else {
+                w.write_bool(false);
+            }
+        }
+        comp_26_4::CONSUMABLE if from <= Version::V26_3 => {
+            w.write_f32(r.read_f32()?);
+            w.write_varint(r.read_varint()?);
+            let (raw, direct) = read_sound_event_26_4(r)?;
+            w.write_bool(true); // 26.4 has_sound
+            write_sound_event_mapped(w, raw, &direct, Version::V26_3);
+            w.write_bool(r.read_bool()?);
+            copy_consume_effects_o2n(r, w, from)?;
+        }
+        comp_26_4::TOOL if from <= Version::V1_21_4 => {
+            let len = r.read_varint_len("o2n_tool")?;
+            w.write_varint(len as i32);
+            for _ in 0..len {
+                copy_idset_mapped(r, w, |id| id)?;
+                let hs = r.read_bool()?;
+                w.write_bool(hs);
+                if hs {
+                    w.write_f32(r.read_f32()?);
+                }
+                let hc = r.read_bool()?;
+                w.write_bool(hc);
+                if hc {
+                    w.write_bool(r.read_bool()?);
+                }
+            }
+            w.write_f32(r.read_f32()?);
+            w.write_varint(r.read_varint()?);
+            w.write_bool(true); // 1.21.5+ can_destroy_blocks_in_creative
+        }
+        comp_26_4::USE_REMAINDER if from <= Version::V26_3 => {
+            upgrade_nested_item_o2n(r, w, from, depth + 1)?;
+        }
+        comp_26_4::CHARGED_PROJECTILES | comp_26_4::BUNDLE_CONTENTS if from <= Version::V26_3 => {
+            let len = r.read_varint_len("o2n_tpl_list")?;
+            w.write_varint(len as i32);
+            for _ in 0..len {
+                upgrade_nested_item_o2n(r, w, from, depth + 1)?;
+            }
+        }
+        comp_26_4::CONTAINER if from <= Version::V26_3 => {
+            let len = r.read_varint_len("o2n_cont")?;
+            w.write_varint(len as i32);
+            for _ in 0..len {
+                if from >= Version::V26_1 {
+                    let has = r.read_bool()?;
+                    w.write_bool(has);
+                    if has {
+                        upgrade_nested_item_o2n(r, w, from, depth + 1)?;
+                    }
+                } else {
+                    let count = r.read_varint()?;
+                    if count <= 0 {
+                        w.write_bool(false);
+                    } else {
+                        w.write_bool(true);
+                        upgrade_nested_slot_body_o2n(r, w, from, count, depth + 1)?;
+                    }
+                }
+            }
+        }
+        _ => {
+            read_write_component_default(r, w, comp_26_4)?;
+        }
+    }
+    Ok(())
+}
+
+fn upgrade_nested_item_o2n(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    from: Version,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let (item_id, count) = if from >= Version::V26_1 {
+        let item_id = r.read_varint()?;
+        let count = r.read_varint()?;
+        (item_id, count)
+    } else {
+        let count = r.read_varint()?;
+        if count <= 0 {
+            w.write_varint(1);
+            w.write_varint(1);
+            w.write_varint(0);
+            w.write_varint(0);
+            return Ok(());
+        }
+        let item_id = r.read_varint()?;
+        (item_id, count)
+    };
+    upgrade_nested_item_body_o2n(r, w, from, item_id, count, depth)
+}
+
+fn upgrade_nested_slot_body_o2n(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    from: Version,
+    count: i32,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let item_id = r.read_varint()?;
+    upgrade_nested_item_body_o2n(r, w, from, item_id, count, depth)
+}
+
+fn upgrade_nested_item_body_o2n(
+    r: &mut BufReader<'_>,
+    w: &mut BufWriter,
+    from: Version,
+    item_id: i32,
+    count: i32,
+    depth: usize,
+) -> Result<(), CodecError> {
+    let add_len = r.read_varint_len("nested_add")?;
+    let rem_len = r.read_varint_len("nested_rem")?;
+    let mut added = Vec::with_capacity(add_len);
+    for _ in 0..add_len {
+        let cid = r.read_varint()?;
+        let mapped_cid = mappings::remap_data_component_o2n(cid, from);
+        let before = r.remaining_slice();
+        let start = r.position();
+        let mut tmp = BufWriter::new();
+        if mapped_cid >= 0 {
+            read_old_component_to_26_4(r, &mut tmp, mapped_cid, from, depth)?;
+            let consumed = r.position() - start;
+            let raw_client = &before[..consumed];
+            added.push(CreativeComp {
+                cid_26_4: mapped_cid,
+                raw_crc: nbt::crc32c(raw_client),
+                client_bytes: raw_client.to_vec(),
+                bytes_26_4: Some(tmp.into_vec()),
+            });
+        }
+    }
+    let mut removed = Vec::with_capacity(rem_len);
+    for _ in 0..rem_len {
+        let cid = r.read_varint()?;
+        let mapped = mappings::remap_data_component_o2n(cid, from);
+        if mapped >= 0 {
+            removed.push(mapped);
+        }
+    }
+    let mut mapped_item = mappings::remap_item_o2n(item_id, from);
+    restore_and_clean_components(from, item_id, &mut mapped_item, &mut added, &mut removed, true);
+
+    let safe_item = if mapped_item >= 0 { mapped_item } else { 1 };
+    w.write_varint(safe_item);
+    w.write_varint(count);
+    w.write_varint(added.len() as i32);
+    w.write_varint(removed.len() as i32);
+    for comp in added {
+        w.write_varint(comp.cid_26_4);
+        let bytes = comp.bytes_26_4.unwrap_or_else(|| {
+            upgrade_creative_component_bytes(comp.cid_26_4, comp.client_bytes, from)
+        });
+        w.write_bytes(&bytes);
+    }
+    for cid in removed {
+        w.write_varint(cid);
+    }
+    Ok(())
+}
+
+fn restore_and_clean_components(
+    from: Version,
+    client_item_id: i32,
+    mapped_item: &mut i32,
+    added: &mut Vec<CreativeComp>,
+    removed: &mut Vec<i32>,
+    allow_legacy_model_fallback: bool,
+) {
+    // 1) Primary always-on restoration via `custom_data["PumpkinVia"]`.
+    let mut restored_via_custom_data = false;
+    if let Some(cd_pos) = added
+        .iter()
+        .rposition(|c| c.cid_26_4 == comp_26_4::CUSTOM_DATA)
+        && let Ok(Some(mut cd_tag)) =
+            read_nameless(&mut BufReader::new(&added[cd_pos].client_bytes))
+        && let Some(pv_tag) = cd_tag.remove(PV_CUSTOM_DATA_KEY)
+        && pv_tag.as_compound().is_some()
+    {
+        restored_via_custom_data = true;
+        let pv_flags = pv_tag.get_i32(PV_FLAGS_KEY).unwrap_or(0) as u8;
+
+        if let Some(orig_id) = pv_tag.get_i32(PV_ITEM_ID_KEY)
+            && is_valid_restored_id(orig_id, client_item_id, from)
+        {
+            *mapped_item = orig_id;
+        }
+
+        let restored_info = pack::lookup_missing_item(*mapped_item, from);
+
+        let is_empty_cd = cd_tag.as_compound().is_some_and(<[_]>::is_empty);
+        if (pv_flags & PV_FLAG_CREATED_CUSTOM_DATA) != 0 && is_empty_cd {
+            added.remove(cd_pos);
+        } else {
+            let mut cw = BufWriter::new();
+            write_nameless(&mut cw, Some(&cd_tag));
+            let cleaned = cw.into_vec();
+            added[cd_pos].raw_crc = nbt::crc32c(&cleaned);
+            added[cd_pos].client_bytes = cleaned.clone();
+            added[cd_pos].bytes_26_4 = Some(cleaned);
+        }
+
+        if (pv_flags & PV_FLAG_ADDED_ITEM_MODEL) != 0 {
+            added.retain(|c| {
+                !(c.cid_26_4 == comp_26_4::ITEM_MODEL
+                    && parse_synthetic_item_model(&c.client_bytes).is_some())
+            });
+        }
+        if (pv_flags & PV_FLAG_ADDED_ITEM_NAME) != 0 {
+            let expected = restored_info.map(|i| i.name);
+            added.retain(|c| {
+                !(c.cid_26_4 == comp_26_4::ITEM_NAME
+                    && is_synthetic_item_name(&c.client_bytes, expected))
+            });
+        }
+        if (pv_flags & PV_FLAG_ADDED_EQUIPPABLE) != 0
+            && let Some((_, asset)) = restored_info.and_then(|i| i.worn)
+        {
+            added.retain(|c| {
+                !(c.cid_26_4 == comp_26_4::EQUIPPABLE
+                    && is_synthetic_equippable(&c.client_bytes, asset))
+            });
+        }
+
+        if let Some(NbtTag::ByteArray(raw_backup)) = pv_tag.get(PV_BACKUP_KEY)
+            && let Some(backup) = decode_component_backup(raw_backup)
+        {
+            for (cid, expected_crc, raw_26_4) in backup.rewritten {
+                if let Some(entry) = added
+                    .iter_mut()
+                    .find(|c| c.cid_26_4 == cid && c.raw_crc == expected_crc)
+                {
+                    entry.bytes_26_4 = Some(raw_26_4);
+                }
+            }
+            for (cid, raw_26_4) in backup.dropped_added {
+                if !added.iter().any(|c| c.cid_26_4 == cid) {
+                    added.push(CreativeComp {
+                        cid_26_4: cid,
+                        raw_crc: 0,
+                        client_bytes: Vec::new(),
+                        bytes_26_4: Some(raw_26_4),
+                    });
+                }
+            }
+            for cid in backup.dropped_removed {
+                if !removed.contains(&cid) {
+                    removed.push(cid);
+                }
+            }
+        }
+    }
+
+    // 2) Legacy fallback for items carrying `item_model = "pumpkinvia:<name>"` without custom_data.
+    if !restored_via_custom_data && allow_legacy_model_fallback {
+        let restored = added.iter().find_map(|c| {
+            (c.cid_26_4 == comp_26_4::ITEM_MODEL)
+                .then(|| parse_synthetic_item_model(&c.client_bytes))
+                .flatten()
+        });
+        if let Some(info) = restored {
+            *mapped_item = i32::from(info.id_26_4);
+            added.retain(|c| {
+                if c.cid_26_4 == comp_26_4::ITEM_MODEL
+                    && parse_synthetic_item_model(&c.client_bytes).is_some()
+                {
+                    return false;
+                }
+                if c.cid_26_4 == comp_26_4::ITEM_NAME
+                    && is_synthetic_item_name(&c.client_bytes, Some(info.name))
+                {
+                    return false;
+                }
+                if let Some((_, asset)) = info.worn
+                    && c.cid_26_4 == comp_26_4::EQUIPPABLE
+                    && is_synthetic_equippable(&c.client_bytes, asset)
+                {
+                    return false;
+                }
+                true
+            });
+        }
+    }
+}
+
 /// Translates Serverbound `SET_CREATIVE_MODE_SLOT` item (`1.21.4` `Slot` or `1.21.5+` `LengthPrefixedSlot`)
-/// to 26.4 `LengthPrefixedSlot`.
+/// to 26.4 `LengthPrefixedSlot`, always restoring downgraded newer items preserved via
+/// `custom_data["PumpkinVia"]`.
 pub fn translate_creative_slot_o2n(
     r: &mut BufReader<'_>,
     w: &mut BufWriter,
@@ -2243,7 +3053,8 @@ pub fn translate_creative_slot_o2n(
 }
 
 /// Translates Serverbound `SET_CREATIVE_MODE_SLOT` to 26.4 `LengthPrefixedSlot`, restoring
-/// newer item IDs and stripping synthetic `pumpkinvia:` components when `restore_pack_items` is set.
+/// preserved newer item IDs & components (and also honoring `item_model`-only pack items when
+/// `restore_pack_items` is set).
 pub fn translate_creative_slot_o2n_with_pack(
     r: &mut BufReader<'_>,
     w: &mut BufWriter,
@@ -2260,7 +3071,7 @@ pub fn translate_creative_slot_o2n_with_pack(
     let add_len = r.read_varint_len("creative_add")?;
     let rem_len = r.read_varint_len("creative_rem")?;
 
-    let mut added: Vec<(i32, Vec<u8>)> = Vec::with_capacity(add_len);
+    let mut added: Vec<CreativeComp> = Vec::with_capacity(add_len);
     for _ in 0..add_len {
         let cid = r.read_varint()?;
         let mapped_cid = mappings::remap_data_component_o2n(cid, from);
@@ -2268,22 +3079,27 @@ pub fn translate_creative_slot_o2n_with_pack(
             let blen = r.read_varint_len("creative_comp_bytes")?;
             let bytes = r.read_bytes(blen)?.to_vec();
             if mapped_cid >= 0 {
-                // Upgrade component payload if trivially compatible; keep exact bytes for passthrough codecs
-                added.push((
-                    mapped_cid,
-                    upgrade_creative_component_bytes(mapped_cid, bytes, from),
-                ));
+                added.push(CreativeComp {
+                    cid_26_4: mapped_cid,
+                    raw_crc: nbt::crc32c(&bytes),
+                    client_bytes: bytes,
+                    bytes_26_4: None,
+                });
             }
         } else {
+            let before = r.remaining_slice();
+            let start = r.position();
             let mut tmp = BufWriter::new();
-            if mapped_cid == comp_26_4::EQUIPPABLE {
-                read_equippable_1_21_4(r, &mut tmp)?;
-                added.push((mapped_cid, tmp.into_vec()));
-            } else if mapped_cid >= 0 {
-                read_write_component_default(r, &mut tmp, mapped_cid)?;
-                added.push((mapped_cid, tmp.into_vec()));
-            } else if cid == 4 {
-                let _ = r.read_bool()?;
+            if mapped_cid >= 0 {
+                read_old_component_to_26_4(r, &mut tmp, mapped_cid, from, 0)?;
+                let consumed = r.position() - start;
+                let raw_client = &before[..consumed];
+                added.push(CreativeComp {
+                    cid_26_4: mapped_cid,
+                    raw_crc: nbt::crc32c(raw_client),
+                    client_bytes: raw_client.to_vec(),
+                    bytes_26_4: Some(tmp.into_vec()),
+                });
             }
         }
     }
@@ -2297,31 +3113,14 @@ pub fn translate_creative_slot_o2n_with_pack(
         }
     }
 
-    if restore_pack_items {
-        let restored = added.iter().find_map(|(cid, bytes)| {
-            (*cid == comp_26_4::ITEM_MODEL)
-                .then(|| parse_synthetic_item_model(bytes))
-                .flatten()
-        });
-        if let Some(info) = restored {
-            mapped_item = i32::from(info.id_26_4);
-            added.retain(|(cid, bytes)| {
-                if *cid == comp_26_4::ITEM_MODEL && parse_synthetic_item_model(bytes).is_some() {
-                    return false;
-                }
-                if *cid == comp_26_4::ITEM_NAME && is_synthetic_item_name(bytes, info.name) {
-                    return false;
-                }
-                if let Some((_, asset)) = info.worn
-                    && *cid == comp_26_4::EQUIPPABLE
-                    && is_synthetic_equippable(bytes, asset)
-                {
-                    return false;
-                }
-                true
-            });
-        }
-    }
+    restore_and_clean_components(
+        from,
+        item_id,
+        &mut mapped_item,
+        &mut added,
+        &mut removed,
+        restore_pack_items,
+    );
 
     if mapped_item < 0 {
         w.write_varint(0);
@@ -2332,8 +3131,11 @@ pub fn translate_creative_slot_o2n_with_pack(
     w.write_varint(mapped_item);
     w.write_varint(added.len() as i32);
     w.write_varint(removed.len() as i32);
-    for (cid, bytes) in added {
-        w.write_varint(cid);
+    for comp in added {
+        let bytes = comp.bytes_26_4.unwrap_or_else(|| {
+            upgrade_creative_component_bytes(comp.cid_26_4, comp.client_bytes, from)
+        });
+        w.write_varint(comp.cid_26_4);
         w.write_varint(bytes.len() as i32);
         w.write_bytes(&bytes);
     }
@@ -2344,12 +3146,25 @@ pub fn translate_creative_slot_o2n_with_pack(
 }
 
 fn upgrade_creative_component_bytes(comp_26_4: i32, bytes: Vec<u8>, from: Version) -> Vec<u8> {
-    if from <= Version::V26_3 && comp_26_4 == comp_26_4::TOOLTIP_DISPLAY {
-        // Prepend split_lines = false
-        let mut out = Vec::with_capacity(bytes.len() + 1);
-        out.push(0);
-        out.extend_from_slice(&bytes);
-        return out;
+    let needs_upgrade = from <= Version::V26_3
+        && matches!(
+            comp_26_4,
+            comp_26_4::TOOLTIP_DISPLAY
+                | comp_26_4::EQUIPPABLE
+                | comp_26_4::CONSUMABLE
+                | comp_26_4::USE_REMAINDER
+                | comp_26_4::CHARGED_PROJECTILES
+                | comp_26_4::BUNDLE_CONTENTS
+                | comp_26_4::CONTAINER
+        );
+    if needs_upgrade {
+        let mut r = BufReader::new(&bytes);
+        let mut out = BufWriter::with_capacity(bytes.len() + 8);
+        if read_old_component_to_26_4(&mut r, &mut out, comp_26_4, from, 0).is_ok()
+            && r.remaining() == 0
+        {
+            return out.into_vec();
+        }
     }
     let _ = skip_nbt_and_return;
     let _ = skip_sound_event;

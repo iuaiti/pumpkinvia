@@ -119,21 +119,11 @@ pub fn translate_clientbound(
         cb_play::OPEN_SCREEN => translate_open_screen(mapped_id, payload, conn),
         cb_play::CONTAINER_CLOSE => translate_container_close(mapped_id, payload, conn),
         cb_play::CONTAINER_SET_DATA => translate_container_set_data(mapped_id, payload, conn),
-        cb_play::CONTAINER_SET_CONTENT => {
-            translate_container_set_content(mapped_id, payload, target, conn.item_pack_options())
-        }
-        cb_play::CONTAINER_SET_SLOT => {
-            translate_container_set_slot(mapped_id, payload, target, conn.item_pack_options())
-        }
-        cb_play::SET_CURSOR_ITEM => {
-            translate_single_slot(mapped_id, payload, target, conn.item_pack_options())
-        }
-        cb_play::SET_PLAYER_INVENTORY => {
-            translate_set_player_inventory(mapped_id, payload, target, conn.item_pack_options())
-        }
-        cb_play::MERCHANT_OFFERS => {
-            translate_merchant_offers(mapped_id, payload, target, conn.item_pack_options())
-        }
+        cb_play::CONTAINER_SET_CONTENT => translate_container_set_content(mapped_id, payload, conn),
+        cb_play::CONTAINER_SET_SLOT => translate_container_set_slot(mapped_id, payload, conn),
+        cb_play::SET_CURSOR_ITEM => translate_single_slot(mapped_id, payload, conn),
+        cb_play::SET_PLAYER_INVENTORY => translate_set_player_inventory(mapped_id, payload, conn),
+        cb_play::MERCHANT_OFFERS => translate_merchant_offers(mapped_id, payload, conn),
         cb_play::UPDATE_RECIPES => {
             translate_update_recipes(mapped_id, payload, target, conn.item_pack_options())
         }
@@ -804,8 +794,7 @@ fn translate_container_set_data(
 fn translate_container_set_content(
     mapped_id: i32,
     payload: &[u8],
-    target: Version,
-    pack_opts: ItemPackOptions,
+    conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
@@ -814,58 +803,56 @@ fn translate_container_set_content(
     let count = r.read_varint_len("container_slots")?;
     w.write_varint(count as i32);
     for _ in 0..count {
-        items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
+        items::translate_slot_n2o_tracked(&mut r, &mut w, conn)?;
     }
-    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?; // carried_item
+    items::translate_slot_n2o_tracked(&mut r, &mut w, conn)?; // carried_item
     Ok(rewrite_bytes(mapped_id, w))
 }
 
 fn translate_container_set_slot(
     mapped_id: i32,
     payload: &[u8],
-    target: Version,
-    pack_opts: ItemPackOptions,
+    conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(r.read_varint()?); // window_id
     w.write_varint(r.read_varint()?); // state_id
     w.write_i16(r.read_i16()?); // slot
-    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
+    items::translate_slot_n2o_tracked(&mut r, &mut w, conn)?;
     Ok(rewrite_bytes(mapped_id, w))
 }
 
 fn translate_single_slot(
     mapped_id: i32,
     payload: &[u8],
-    target: Version,
-    pack_opts: ItemPackOptions,
+    conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
-    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
+    items::translate_slot_n2o_tracked(&mut r, &mut w, conn)?;
     Ok(rewrite_bytes(mapped_id, w))
 }
 
 fn translate_set_player_inventory(
     mapped_id: i32,
     payload: &[u8],
-    target: Version,
-    pack_opts: ItemPackOptions,
+    conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(r.read_varint()?); // slot
-    items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
+    items::translate_slot_n2o_tracked(&mut r, &mut w, conn)?;
     Ok(rewrite_bytes(mapped_id, w))
 }
 
 fn translate_merchant_offers(
     mapped_id: i32,
     payload: &[u8],
-    target: Version,
-    pack_opts: ItemPackOptions,
+    conn: &mut ConnState,
 ) -> Result<PacketAction, CodecError> {
+    let target = conn.version;
+    let pack_opts = conn.item_pack_options();
     let mut r = BufReader::new(payload);
     let mut w = BufWriter::with_capacity(payload.len());
     w.write_varint(r.read_varint()?); // window_id
@@ -873,7 +860,7 @@ fn translate_merchant_offers(
     w.write_varint(count as i32);
     for _ in 0..count {
         items::translate_item_cost_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
-        items::translate_slot_n2o_with_pack(&mut r, &mut w, target, pack_opts)?;
+        items::translate_slot_n2o_tracked(&mut r, &mut w, conn)?;
         let has_b = r.read_bool()?;
         w.write_bool(has_b);
         if has_b {
