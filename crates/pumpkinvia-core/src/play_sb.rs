@@ -91,8 +91,7 @@ pub fn translate_serverbound(
             sb_play::SET_GAME_RULE => {
                 // Pumpkin's frozen WIT 0.2.1 maps both Java 26.4 (778) and 26.4.1 (779) to V264.
                 // Pass native 26.4.1 (VarInt rule_id, String value) payloads straight through.
-                if is_valid_set_game_rule_26_4_1(payload)
-                    && !looks_like_set_game_rule_26_4(payload)
+                if is_valid_set_game_rule_26_4_1(payload) && !looks_like_set_game_rule_26_4(payload)
                 {
                     Ok(PacketAction::Pass)
                 } else {
