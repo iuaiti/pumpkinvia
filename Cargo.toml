@@ -14,7 +14,7 @@ description = "In-process Minecraft Java Edition multiversion (1.21.4 - 26.4) pl
 crate-type = ["cdylib"]
 
 [dependencies]
-pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "b8198bc7e32d287be811d7fce8db04f21c05d86d" }
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin.git", rev = "cfe644483a030140832c6e6812d5942319f71b3d" }
 pumpkinvia-core = { path = "crates/pumpkinvia-core" }
 tracing = "0.1"
 

@@ -88,7 +88,17 @@ pub fn translate_serverbound(
     let from = conn.version;
     if from >= Version::V26_4 {
         return match packet_id {
-            sb_play::SET_GAME_RULE => translate_set_game_rule(packet_id, payload),
+            sb_play::SET_GAME_RULE => {
+                // Pumpkin's frozen WIT 0.2.1 maps both Java 26.4 (778) and 26.4.1 (779) to V264.
+                // Pass native 26.4.1 (VarInt rule_id, String value) payloads straight through.
+                if is_valid_set_game_rule_26_4_1(payload)
+                    && !looks_like_set_game_rule_26_4(payload)
+                {
+                    Ok(PacketAction::Pass)
+                } else {
+                    translate_set_game_rule(packet_id, payload)
+                }
+            }
             sb_play::CUSTOM_PAYLOAD if mod_list_exceeds_26_4_1_caps(payload) => {
                 Ok(PacketAction::Cancel { extras: Vec::new() })
             }
@@ -570,6 +580,57 @@ pub(crate) fn mod_list_exceeds_26_4_1_caps(payload: &[u8]) -> bool {
         }
     }
     false
+}
+
+fn is_valid_set_game_rule_26_4_1(payload: &[u8]) -> bool {
+    let mut r = BufReader::new(payload);
+    let Ok(count) = r.read_varint_len("set_game_rule_26_4_1") else {
+        return false;
+    };
+    if count == 0 || count > MAX_GAME_RULE_ENTRIES || count > r.remaining() / 2 {
+        return false;
+    }
+    for _ in 0..count {
+        let Ok(id) = r.read_varint() else {
+            return false;
+        };
+        if !(0..GAME_RULES_26_4_1.len() as i32).contains(&id) {
+            return false;
+        }
+        let Ok(val) = r.read_string() else {
+            return false;
+        };
+        if val.encode_utf16().count() > MAX_GAME_RULE_VALUE_UTF16 {
+            return false;
+        }
+    }
+    r.remaining() == 0
+}
+
+fn looks_like_set_game_rule_26_4(payload: &[u8]) -> bool {
+    let mut r = BufReader::new(payload);
+    let Ok(count) = r.read_varint_len("set_game_rule_26_4") else {
+        return false;
+    };
+    if count == 0 || count > r.remaining() / 2 {
+        return false;
+    }
+    for _ in 0..count {
+        let Ok(key) = r.read_string() else {
+            return false;
+        };
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.' | b'/' | b'-'))
+        {
+            return false;
+        }
+        if r.read_string().is_err() {
+            return false;
+        }
+    }
+    r.remaining() == 0
 }
 
 fn translate_set_game_rule(target_id: i32, payload: &[u8]) -> Result<PacketAction, CodecError> {

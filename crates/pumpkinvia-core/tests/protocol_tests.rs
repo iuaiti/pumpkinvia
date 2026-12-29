@@ -2345,6 +2345,67 @@ fn s778_779_set_game_rule_edge_cases_and_mod_list() {
         .is_err()
     );
 
+    // Native 26.4.1 SET_GAME_RULE payloads (VarInt rule_id, String value) pass through when
+    // Pumpkin's WIT 0.2.1 maps both 26.4 and 26.4.1 connections to JavaMinecraftVersion::V264.
+    let mut native_rule0 = BufWriter::new();
+    native_rule0.write_varint(1);
+    native_rule0.write_varint(0); // advance_time
+    native_rule0.write_string("false");
+    assert_eq!(
+        translate_play_serverbound(
+            &reg,
+            930,
+            Version::V26_4,
+            sb_play::SET_GAME_RULE,
+            native_rule0.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Pass
+    );
+
+    let mut native_multi = BufWriter::new();
+    native_multi.write_varint(2);
+    native_multi.write_varint(18); // keep_inventory
+    native_multi.write_string("true");
+    native_multi.write_varint(38); // pvp
+    native_multi.write_string("false");
+    assert_eq!(
+        translate_play_serverbound(
+            &reg,
+            930,
+            Version::V26_4,
+            sb_play::SET_GAME_RULE,
+            native_multi.as_slice(),
+        )
+        .unwrap(),
+        PacketAction::Pass
+    );
+
+    // Contrived 26.4 payload whose first key byte is ':' (58) with 54-char value still translates
+    let val_54 = "x".repeat(54);
+    let mut colon_gr = BufWriter::new();
+    colon_gr.write_varint(1);
+    colon_gr.write_string(":pvp");
+    colon_gr.write_string(&val_54);
+    let PacketAction::Rewrite {
+        payload: colon_out, ..
+    } = translate_play_serverbound(
+        &reg,
+        930,
+        Version::V26_4,
+        sb_play::SET_GAME_RULE,
+        colon_gr.as_slice(),
+    )
+    .unwrap()
+    else {
+        panic!("expected Rewrite for 26.4 :pvp SET_GAME_RULE");
+    };
+    let mut cr = BufReader::new(&colon_out);
+    assert_eq!(cr.read_varint().unwrap(), 1);
+    assert_eq!(cr.read_varint().unwrap(), 38);
+    assert_eq!(cr.read_string().unwrap(), val_54);
+    assert_eq!(cr.remaining(), 0);
+
     // minecraft:mod_list filtering in both Configuration and Play across versions
     let ok_mod = build_mod_list_payload("minecraft:mod_list", &"a".repeat(256), &"b".repeat(64));
     let long_mod = build_mod_list_payload("minecraft:mod_list", &"a".repeat(257), "v");
