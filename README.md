@@ -1,6 +1,6 @@
 # PumpkinVia
 
-In-process Java Edition multiversion plugin for **Pumpkin 26.4.1** (protocol `779`), built against `pumpkin-plugin-api` (`0.3.0+26.4.1-26.70`, git rev `b8198bc` until published on crates.io).
+In-process Java Edition multiversion plugin for **Pumpkin 26.4.1** (protocol `779`), built against `pumpkin-plugin-api` (`0.3.1+26.4.1-26.70`, frozen `pumpkin:plugin@0.2.1` WIT ABI, git rev `cfe6444` until published on crates.io).
 
 > [!WARNING]
 > **Beta Release:** PumpkinVia is currently in early **beta** and under active development. Protocol translation (`1.21.4`–`26.4` → Pumpkin `26.4.1`) may still contain bugs, chunk/rendering glitches, intermittent lag, or proxy/compatibility issues, and upstream Pumpkin `26.4.1` is also changing rapidly. **Back up your worlds and test thoroughly before using on a live server.**
@@ -60,7 +60,7 @@ No Mojang assets are bundled in this repository or in plugin releases. To enable
 
 ## Version Compatibility & Encryption Notes
 
-- Because Pumpkin `26.4.1` added `v-26-4-1` to `enum java-minecraft-version` in `pumpkin:plugin@0.2.1`, builds targeting **Pumpkin `26.4.1`** require Pumpkin `26.4.1` (`0.3.0+26.4.1-26.70`). For older **Pumpkin `26.4`** servers, use release `v0.1.0-beta.1`.
+- Built against the frozen **`pumpkin:plugin@0.2.1`** WIT ABI (after Pumpkin PR `#5294` reverted the temporary `v-26-4-1` enum variant), so `v0.1.0-beta.3+` loads cleanly on current **Pumpkin `26.4.1`** servers (and avoids the `pumpkin:plugin/player@0.2.1` linker mismatch seen with `v0.1.0-beta.2` on post-`#5294` builds). For older **Pumpkin `26.4`** servers, use release `v0.1.0-beta.1`.
 - Pumpkin `26.4.1` (`nightly` / PR #5079) now encodes RSA login requests and decodes responses using the `26.3` layout for `< 26.4` clients, and passes each client's own protocol version into the `26.4+` key exchange. Older Pumpkin `26.4` builds still require `encryption = false` when accepting `< 26.4` clients.
 
 ## Building & Testing
